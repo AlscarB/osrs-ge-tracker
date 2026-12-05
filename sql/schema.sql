@@ -1,0 +1,258 @@
+-- =====================================================================
+-- osrs-ge-tracker : database schema
+-- =====================================================================
+-- This file creates the database and all 7 tables for the project.
+--
+-- It is SAFE TO RE-RUN. Every statement uses "IF NOT EXISTS", so running
+-- it a second time will not delete or change any data that is already
+-- stored. That matters because the collector will be filling these
+-- tables every hour, and we never want a setup script to wipe history.
+--
+-- Written for TiDB Cloud Starter, which speaks MySQL. Everything here
+-- is plain MySQL 8 syntax, so it also runs on a local MySQL install.
+--
+-- A few design rules used all the way through:
+--
+--   1. ALL TIMES ARE STORED IN UTC (Coordinated Universal Time).
+--      The prices API gives times as Unix timestamps, which are UTC.
+--      Melbourne changes its clocks for daylight saving, so storing
+--      local time would create duplicate or missing hours twice a
+--      year. We convert to Melbourne time only when displaying data.
+--
+--   2. DATETIME, NOT TIMESTAMP, for time columns.
+--      MySQL's TIMESTAMP type silently converts values using the
+--      session's time zone and stops working in the year 2038.
+--      DATETIME stores exactly what we give it.
+--
+--   3. BIG NUMBERS FOR PRICES.
+--      The wiki docs warn prices can be bigger than a 32-bit INT
+--      (max about 2.1 billion) and that averages can have decimals.
+--      So averages use DECIMAL(16,2) and volumes use BIGINT.
+--
+--   4. NO SEMICOLONS INSIDE COMMENTS.
+--      The setup script splits this file into separate statements at
+--      each semicolon, so comments must never contain one.
+-- =====================================================================
+
+
+-- ---------------------------------------------------------------------
+-- The database itself.
+-- utf8mb4 is MySQL's "full" Unicode character set. Plain "utf8" in
+-- MySQL is an old, cut-down version that cannot store some characters,
+-- so utf8mb4 is the safe default.
+-- ---------------------------------------------------------------------
+CREATE DATABASE IF NOT EXISTS osrs_tracker
+    CHARACTER SET utf8mb4
+    COLLATE utf8mb4_general_ci;
+
+USE osrs_tracker;
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 1: items
+-- One row per tradeable item, filled from the API's /mapping endpoint.
+-- This is the "parent" table. Price and flag rows point back to it.
+--
+-- is_tracked decides which items get hourly price snapshots.
+-- We track roughly the top 300 by GP traded, plus any you add by hand.
+-- tracked_reason records WHY an item is tracked, so a re-ranking job
+-- can refresh the top 300 without un-tracking your manual picks.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS items (
+    -- Item IDs come from the game itself, so we do NOT auto-increment.
+    item_id         INT UNSIGNED    NOT NULL,
+    name            VARCHAR(100)    NOT NULL,
+    examine         VARCHAR(255)    NULL,
+    members         BOOLEAN         NOT NULL DEFAULT 0,
+    -- Some items have no buy limit or alch value in the mapping,
+    -- so these columns are allowed to be NULL (empty).
+    buy_limit       INT UNSIGNED    NULL,
+    value           INT UNSIGNED    NULL,
+    low_alch        INT UNSIGNED    NULL,
+    high_alch       INT UNSIGNED    NULL,
+    icon            VARCHAR(100)    NULL,
+    is_tracked      BOOLEAN         NOT NULL DEFAULT 0,
+    tracked_reason  ENUM('top_volume', 'manual') NULL,
+    -- DEFAULT CURRENT_TIMESTAMP fills these in automatically.
+    -- Our connection code sets the session time zone to UTC first,
+    -- so these automatic times are UTC as well.
+    first_seen      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_updated    DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP
+                                    ON UPDATE CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (item_id),
+    -- Index so "show me all tracked items" does not scan every row.
+    INDEX idx_items_tracked (is_tracked),
+    -- Index so searching items by name in the dashboard is quick.
+    INDEX idx_items_name (name)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 2: price_hourly
+-- One row per tracked item per hour, from the API's /1h endpoint.
+-- This is the biggest table, roughly 7,200 new rows a day.
+--
+-- COMPOSITE PRIMARY KEY (item_id, ts):
+-- An item can only have ONE row for a given hour. If the collector
+-- accidentally runs twice in the same hour, the second insert hits
+-- this key instead of creating a duplicate. The collector will use
+-- "INSERT ... ON DUPLICATE KEY UPDATE" so a re-run just refreshes
+-- the row. This "safe to run twice" idea is called idempotency.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS price_hourly (
+    item_id     INT UNSIGNED     NOT NULL,
+    -- Start of the hour this average covers, in UTC.
+    ts          DATETIME         NOT NULL,
+    -- Average instant-buy price (the "high") and instant-sell
+    -- price (the "low") for that hour. NULL if nobody traded
+    -- that side of the item during the hour.
+    avg_high    DECIMAL(16,2)    NULL,
+    avg_low     DECIMAL(16,2)    NULL,
+    -- How many were traded at the high and low prices.
+    high_vol    BIGINT UNSIGNED  NOT NULL DEFAULT 0,
+    low_vol     BIGINT UNSIGNED  NOT NULL DEFAULT 0,
+
+    PRIMARY KEY (item_id, ts),
+    -- The primary key already makes "one item over time" fast.
+    -- This extra index makes "all items at one time" fast too,
+    -- which the top risers/fallers queries need.
+    INDEX idx_hourly_ts (ts),
+    CONSTRAINT fk_hourly_item
+        FOREIGN KEY (item_id) REFERENCES items (item_id)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 3: price_daily
+-- One row per item per day. Two sources feed this table:
+--   backfill = the one-off /timeseries?lookback=1y pull, which gives
+--              about a year of daily history straight away
+--   rollup   = later, we summarise each finished day of price_hourly
+--              into a single daily row
+-- Keeping daily data in its own table keeps long-range charts fast,
+-- because they read 365 rows per item instead of 8,760.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS price_daily (
+    item_id     INT UNSIGNED     NOT NULL,
+    day         DATE             NOT NULL,
+    avg_high    DECIMAL(16,2)    NULL,
+    avg_low     DECIMAL(16,2)    NULL,
+    high_vol    BIGINT UNSIGNED  NOT NULL DEFAULT 0,
+    low_vol     BIGINT UNSIGNED  NOT NULL DEFAULT 0,
+    source      ENUM('backfill', 'rollup') NOT NULL,
+
+    PRIMARY KEY (item_id, day),
+    INDEX idx_daily_day (day),
+    CONSTRAINT fk_daily_item
+        FOREIGN KEY (item_id) REFERENCES items (item_id)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 4: player_counts
+-- Total players online, captured each hour.
+-- The key is (ts, source) rather than just ts, so that if we later add
+-- Steam player counts they can sit alongside the official world list
+-- numbers for the same hour without clashing.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS player_counts (
+    ts              DATETIME            NOT NULL,
+    source          VARCHAR(30)         NOT NULL DEFAULT 'world_list',
+    total_players   INT UNSIGNED        NOT NULL,
+    -- How many worlds were added up. A sudden drop here usually means
+    -- the source changed or failed, not that players vanished, so it
+    -- is a handy sanity check.
+    worlds_counted  SMALLINT UNSIGNED   NULL,
+
+    PRIMARY KEY (ts, source)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 5: game_updates
+-- News posts and patch dates, used to line price moves up with updates.
+--
+-- Here we DO auto-increment the ID, because news posts do not come with
+-- a neat numeric ID of their own. The URL is UNIQUE instead, so the
+-- same post can never be saved twice even if the feed repeats it.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS game_updates (
+    update_id       INT UNSIGNED    NOT NULL AUTO_INCREMENT,
+    title           VARCHAR(255)    NOT NULL,
+    published_at    DATETIME        NOT NULL,
+    url             VARCHAR(500)    NOT NULL,
+    -- e.g. "Game Updates", "Community", "Future Updates".
+    category        VARCHAR(50)     NULL,
+    source          ENUM('news_feed', 'backfill') NOT NULL,
+    added_at        DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (update_id),
+    UNIQUE KEY uq_updates_url (url),
+    -- "Which update happened closest to this date?" needs this index.
+    INDEX idx_updates_published (published_at)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 6: flags
+-- Unusual market moves that our SQL analysis detects, e.g. an hour
+-- where volume was far above an item's normal level.
+--
+-- update_id links a flag to the game update it lines up with, if any.
+-- It is NULLABLE because many flags will not match any update.
+-- ON DELETE SET NULL means: if an update row is ever deleted, the flag
+-- stays but loses its link, instead of blocking the delete.
+--
+-- The UNIQUE key stops the same flag being recorded twice when the
+-- detection query is re-run over the same time period.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS flags (
+    flag_id         BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    item_id         INT UNSIGNED    NOT NULL,
+    ts              DATETIME        NOT NULL,
+    flag_type       ENUM('volume_spike', 'price_jump', 'price_drop') NOT NULL,
+    -- What we saw, what "normal" looked like, and how far apart they
+    -- are. For volume spikes, score will be a z-score, meaning how
+    -- many standard deviations above the item's normal level it was.
+    -- For price moves, score will be the percentage change.
+    metric_value    DECIMAL(20,2)   NOT NULL,
+    baseline        DECIMAL(20,2)   NULL,
+    score           DECIMAL(10,2)   NULL,
+    update_id       INT UNSIGNED    NULL,
+    created_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (flag_id),
+    UNIQUE KEY uq_flags_item_ts_type (item_id, ts, flag_type),
+    INDEX idx_flags_ts (ts),
+    CONSTRAINT fk_flags_item
+        FOREIGN KEY (item_id) REFERENCES items (item_id),
+    CONSTRAINT fk_flags_update
+        FOREIGN KEY (update_id) REFERENCES game_updates (update_id)
+        ON DELETE SET NULL
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 7: collector_runs
+-- A log row for every time a collector job runs.
+-- The job writes a 'running' row when it starts, then updates it to
+-- 'success' or 'failed' when it finishes. A row stuck on 'running'
+-- means the job crashed hard or was killed part way through.
+-- This lets the dashboard show pipeline health: last successful run,
+-- failure rate, rows written per run.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS collector_runs (
+    run_id          BIGINT UNSIGNED NOT NULL AUTO_INCREMENT,
+    -- e.g. 'prices_hourly', 'mapping', 'player_counts', 'news'.
+    job_name        VARCHAR(50)     NOT NULL,
+    started_at      DATETIME        NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    finished_at     DATETIME        NULL,
+    status          ENUM('running', 'success', 'failed') NOT NULL DEFAULT 'running',
+    rows_written    INT UNSIGNED    NOT NULL DEFAULT 0,
+    error_message   TEXT            NULL,
+
+    PRIMARY KEY (run_id),
+    -- "Latest run of each job" is the most common question here.
+    INDEX idx_runs_job_started (job_name, started_at)
+);

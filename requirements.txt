@@ -1,0 +1,14 @@
+# Python packages this project needs.
+# Install them all with:  pip install -r requirements.txt
+#
+# ">=" means "this version or newer", so you get bug fixes but we
+# know the minimum version the code was written against.
+
+# Talks to the MySQL-compatible TiDB database.
+PyMySQL>=1.1
+# Trusted certificate list, used to encrypt the database connection.
+certifi>=2024.2.2
+# Reads settings from the .env file.
+python-dotenv>=1.0
+# Makes web requests to the OSRS Wiki prices API (used from batch 2).
+requests>=2.31
