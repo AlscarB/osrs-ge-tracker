@@ -124,6 +124,29 @@ def get_hourly_prices(timestamp: int) -> tuple[int, dict]:
     return hour_start, payload.get("data", {})
 
 
+def get_timeseries(item_id: int, lookback: str) -> list[dict]:
+    """
+    Get price history for ONE item.
+
+    lookback: how far back to go. We use two values:
+        "1y" -> about 365 points, one per DAY
+        "7d" -> about 168 points, one per HOUR
+    (The wiki says the spacing between points may change without
+    notice, so backfill.py checks the actual spacing it gets back.)
+
+    Each point looks like:
+        {"timestamp": 1764374400, "avgHighPrice": 1333089,
+         "avgLowPrice": 1307973, "highPriceVolume": 2521,
+         "lowPriceVolume": 2764}
+
+    This is the ONE place we request item by item, because there's no
+    "all items" version of history. That's why backfill.py runs once,
+    slowly, with a pause between every request.
+    """
+    payload = _get_json("/timeseries", params={"id": item_id, "lookback": lookback})
+    return payload.get("data", [])
+
+
 def wiki_icon_url(icon_filename: str | None) -> str | None:
     """
     Turn an icon filename from /mapping into a full image link.
