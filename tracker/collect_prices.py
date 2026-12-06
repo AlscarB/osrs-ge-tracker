@@ -5,7 +5,18 @@ The hourly job. Saves average prices and volumes for every TRACKED
 item into price_hourly.
 
 HOW TO RUN:   python -m tracker.collect_prices
-HOW OFTEN:    every hour (batch 4 schedules it on GitHub Actions)
+              python -m tracker.collect_prices --hours 24   (catch-up)
+HOW OFTEN:    every hour, on GitHub Actions (.github/workflows/hourly.yml)
+
+CATCH-UP MODE
+-------------
+Normally each run looks back 3 hours (see below). After a longer
+outage, like your PC being off overnight before Actions was set up,
+or GitHub Actions having a bad day, run it with --hours to fill the
+gap, e.g. --hours 24 for the last day. The same upsert logic means
+hours we already have just get refreshed, never duplicated.
+Capped at 168 hours (7 days) to stop a typo like --hours 10000 from
+firing off thousands of requests at the wiki.
 
 THE "LAST 3 FINISHED HOURS" DESIGN
 ----------------------------------
@@ -31,6 +42,7 @@ The API works in Unix time (UTC). We store UTC as well and only
 convert to Melbourne time in the dashboard.
 """
 
+import argparse
 import time
 from datetime import datetime, timezone
 
@@ -38,7 +50,8 @@ from tracker import api
 from tracker.db import get_connection
 from tracker.run_log import JobRun
 
-HOURS_TO_FETCH = 3
+DEFAULT_HOURS = 3
+MAX_HOURS = 168
 SECONDS_PER_HOUR = 3600
 
 UPSERT_SQL = """
@@ -112,7 +125,25 @@ def build_rows(hour_start: int, data: dict, tracked_ids: list[int]) -> list[tupl
     return rows
 
 
+def parse_args() -> argparse.Namespace:
+    """
+    Read options typed after the command, e.g. "--hours 24".
+    argparse also gives you a free help screen:
+        python -m tracker.collect_prices --help
+    """
+    parser = argparse.ArgumentParser(description="Collect hourly GE prices for tracked items.")
+    parser.add_argument(
+        "--hours", type=int, default=DEFAULT_HOURS,
+        help=f"how many finished hours to look back (default {DEFAULT_HOURS}, max {MAX_HOURS})",
+    )
+    args = parser.parse_args()
+    if not 1 <= args.hours <= MAX_HOURS:
+        parser.error(f"--hours must be between 1 and {MAX_HOURS}")
+    return args
+
+
 def main() -> None:
+    args = parse_args()
     with JobRun("prices_hourly") as run:
         with get_connection() as conn:
             tracked_ids = get_tracked_item_ids(conn)
@@ -122,10 +153,10 @@ def main() -> None:
                     "No items are tracked yet. Run sql/track_test_items.sql "
                     "(or the batch 3 ranking script) first."
                 )
-            print(f"Tracking {len(tracked_ids)} items.")
+            print(f"Tracking {len(tracked_ids)} items, looking back {args.hours} hours.")
 
             total_rows = 0
-            for i, requested_hour in enumerate(last_finished_hours(HOURS_TO_FETCH)):
+            for i, requested_hour in enumerate(last_finished_hours(args.hours)):
                 if i > 0:
                     time.sleep(1)  # be polite between requests
 

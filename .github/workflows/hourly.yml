@@ -1,0 +1,87 @@
+# =====================================================================
+# hourly.yml : collects GE prices every hour on GitHub's servers
+# =====================================================================
+# GitHub Actions reads any .yml file in .github/workflows/ and runs it
+# when its trigger fires. Each run gets a brand new Linux machine,
+# sets it up from scratch, runs our script, then throws the machine
+# away. Free and unlimited for public repos.
+#
+# YAML basics: indentation (spaces, never tabs) shows what belongs
+# to what, like Python. "key: value" pairs, and "- item" for lists.
+# =====================================================================
+
+name: Hourly price collector
+
+on:
+  # ---- Trigger 1: a timer ----
+  # Cron format is 5 fields: minute hour day-of-month month day-of-week.
+  # "7 * * * *" = minute 7 of every hour, every day. Times are UTC.
+  # Why :07 and not :00?
+  #   - gives the wiki a few minutes to publish the hour that just ended
+  #   - :00 is GitHub's busiest moment, when scheduled runs are most
+  #     likely to be delayed or dropped
+  # GitHub can still start runs late. That's what the 3 hour look-back
+  # in collect_prices.py is for.
+  schedule:
+    - cron: "7 * * * *"
+
+  # ---- Trigger 2: a "Run workflow" button on the Actions tab ----
+  # Handy for testing, or for a catch-up run after an outage.
+  workflow_dispatch:
+    inputs:
+      hours:
+        description: "Hours to look back (3 normally, up to 168 for catch-up)"
+        required: false
+        default: "3"
+
+# Only one hourly run at a time. If a run is somehow still going when
+# the next one starts, the new one waits in line instead of both
+# writing at once. cancel-in-progress: false = wait, don't cancel.
+concurrency:
+  group: hourly-prices
+  cancel-in-progress: false
+
+jobs:
+  collect:
+    runs-on: ubuntu-latest
+    # Kill the run if it takes over 10 minutes. A normal run takes
+    # well under a minute, so anything longer means something's stuck.
+    timeout-minutes: 10
+
+    # Settings for our scripts, pulled from the repo's encrypted
+    # Secrets (Settings > Secrets and variables > Actions). This does
+    # the same job as your .env file does on your PC. config.py reads
+    # them exactly the same way, so no code changes needed.
+    env:
+      TIDB_HOST: ${{ secrets.TIDB_HOST }}
+      TIDB_USER: ${{ secrets.TIDB_USER }}
+      TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+      CONTACT: ${{ secrets.CONTACT }}
+
+    steps:
+      # 1. Download a copy of the repo onto the fresh machine.
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      # 2. Install Python. cache: pip saves the downloaded packages
+      #    between runs, so installing is faster after the first time.
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # 3. Install our packages, the same list you installed locally.
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      # 4. Run the collector.
+      #    The hours value goes through an environment variable instead
+      #    of being pasted straight into the command. That's a GitHub
+      #    security recommendation: pasting user-typed input directly
+      #    into a shell command lets someone sneak in extra commands.
+      #    On a timer run there's no input, so it falls back to 3.
+      - name: Collect prices
+        env:
+          HOURS: ${{ github.event.inputs.hours || '3' }}
+        run: python -m tracker.collect_prices --hours "$HOURS"

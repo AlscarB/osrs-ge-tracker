@@ -1,0 +1,90 @@
+# =====================================================================
+# daily.yml : maintenance jobs
+# =====================================================================
+#   Daily   : refresh the item list (new items from game updates)
+#   Weekly  : re-rank the top 300, then backfill history for any items
+#             that just got added
+#
+# One file with two timers. Each step checks WHICH timer fired (or
+# which option you picked on the button) and only runs if it applies.
+# =====================================================================
+
+name: Daily and weekly maintenance
+
+on:
+  schedule:
+    # Every day 17:23 UTC = about 4:23am Melbourne during daylight
+    # saving (5:23am in winter). Overnight, so it's quiet.
+    - cron: "23 17 * * *"
+    # Sundays 17:53 UTC = Monday morning in Melbourne.
+    # Half an hour after the daily job, so ranking uses the
+    # freshly refreshed item list.
+    - cron: "53 17 * * 0"
+
+  workflow_dispatch:
+    inputs:
+      job:
+        description: "Which job to run"
+        required: true
+        default: "mapping"
+        # type: choice shows a dropdown on the button
+        type: choice
+        options:
+          - mapping
+          - rank_and_backfill
+          - all
+
+# Don't let two maintenance runs overlap (e.g. a manual run while the
+# scheduled one is going).
+concurrency:
+  group: maintenance
+  cancel-in-progress: false
+
+jobs:
+  maintenance:
+    runs-on: ubuntu-latest
+    # The weekly backfill only does NEW items, usually a handful, but
+    # allow plenty of room in case a lot get added at once.
+    timeout-minutes: 30
+
+    env:
+      TIDB_HOST: ${{ secrets.TIDB_HOST }}
+      TIDB_USER: ${{ secrets.TIDB_USER }}
+      TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+      CONTACT: ${{ secrets.CONTACT }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      # "if:" decides whether a step runs.
+      # github.event.schedule holds the cron text of the timer that
+      # fired, so we can tell the daily timer from the weekly one.
+      # inputs.job is the dropdown choice on a manual run (empty on
+      # timer runs).
+      - name: Refresh item list
+        if: >-
+          github.event.schedule == '23 17 * * *' ||
+          inputs.job == 'mapping' || inputs.job == 'all'
+        run: python -m tracker.collect_mapping
+
+      - name: Re-rank top items
+        if: >-
+          github.event.schedule == '53 17 * * 0' ||
+          inputs.job == 'rank_and_backfill' || inputs.job == 'all'
+        run: python -m tracker.rank_items
+
+      - name: Backfill newly tracked items
+        if: >-
+          github.event.schedule == '53 17 * * 0' ||
+          inputs.job == 'rank_and_backfill' || inputs.job == 'all'
+        run: python -m tracker.backfill
