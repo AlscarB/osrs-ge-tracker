@@ -1,5 +1,5 @@
 # =====================================================================
-# hourly.yml : collects GE prices and player counts every hour
+# hourly.yml : collects prices and player counts, then analyses them
 # =====================================================================
 # GitHub Actions reads any .yml file in .github/workflows/ and runs it
 # when its trigger fires. Each run gets a brand new Linux machine,
@@ -94,3 +94,14 @@ jobs:
       - name: Collect player counts
         if: ${{ !cancelled() }}
         run: python -m tracker.collect_players
+
+      # 6. Roll finished days of hourly prices up into daily rows.
+      - name: Roll up daily prices
+        if: ${{ !cancelled() }}
+        run: python -m tracker.rollup_daily
+
+      # 7. Look for unusual moves in the fresh data. Runs after the
+      #    rollup so the price checks see yesterday's daily row.
+      - name: Detect flags
+        if: ${{ !cancelled() }}
+        run: python -m tracker.detect_flags

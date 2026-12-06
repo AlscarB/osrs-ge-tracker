@@ -1,0 +1,310 @@
+-- =====================================================================
+-- views.sql : the analysis layer
+-- =====================================================================
+-- A VIEW is a saved SELECT query with a name. It stores no data of its
+-- own. Every time something reads from a view, the database runs the
+-- query underneath against the latest data. So the dashboard can just
+-- say "SELECT * FROM v_movers" and always get fresh numbers, while all
+-- the actual logic lives here in one readable file.
+--
+-- Run by:  python -m tracker.setup_db  (re-run it whenever this changes)
+-- CREATE OR REPLACE makes every statement safe to re-run.
+--
+-- SHARED IDEAS USED BELOW
+-- * MID PRICE: halfway between the instant-buy price (avg_high) and
+--   the instant-sell price (avg_low). If only one side traded, use that
+--   side on its own. COALESCE(a, b, c) returns the first non-NULL value.
+-- * ALL TIMES ARE UTC. The dashboard converts to Melbourne time.
+-- * WINDOW FUNCTIONS: a function with OVER (...) looks at OTHER rows
+--   related to the current one without collapsing them into groups.
+--   LAG(x) = the value of x on the previous row. ROW_NUMBER() = 1, 2, 3
+--   counting down a ranked list. PARTITION BY = restart for each item
+--   (or each update).
+-- =====================================================================
+
+
+-- ---------------------------------------------------------------------
+-- v_hourly / v_daily : the price tables plus mid price and total volume
+-- Small helper views so every other view uses one definition of "mid".
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_hourly AS
+SELECT
+    item_id,
+    ts,
+    avg_high,
+    avg_low,
+    COALESCE((avg_high + avg_low) / 2, avg_high, avg_low) AS mid,
+    high_vol + low_vol AS volume
+FROM price_hourly;
+
+CREATE OR REPLACE VIEW v_daily AS
+SELECT
+    item_id,
+    day,
+    avg_high,
+    avg_low,
+    COALESCE((avg_high + avg_low) / 2, avg_high, avg_low) AS mid,
+    high_vol + low_vol AS volume,
+    source
+FROM price_daily;
+
+
+-- ---------------------------------------------------------------------
+-- v_item_latest : one row per tracked item, its most recent hour
+-- ---------------------------------------------------------------------
+-- FLIPPING MATHS (buy low, sell high):
+--   buy_price  = avg_low   (what you'd pay putting in a low buy offer)
+--   sell_price = avg_high  (what you'd get putting in a high sell offer)
+--   ge_tax     = 2% of the sell price, rounded down, max 5M per item.
+--                Old school bonds (13190) are exempt. Other exempt items
+--                are cheap ones where 2% rounds to almost nothing anyway.
+--   margin     = sell - buy - tax, per item
+--   roi_pct    = margin as a percentage of what you paid
+--   profit_per_limit = margin x buy limit, the most you could make per
+--                4-hour buy limit window
+--
+-- "Most recent hour" = the latest hour that actually had a price, found
+-- with ROW_NUMBER() counting back from the newest hour for each item.
+-- Only the last 2 days are searched, which keeps the view fast.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_item_latest AS
+SELECT
+    i.item_id,
+    i.name,
+    i.icon,
+    i.members,
+    i.buy_limit,
+    i.high_alch,
+    latest.ts                                   AS latest_ts,
+    latest.avg_low                              AS buy_price,
+    latest.avg_high                             AS sell_price,
+    latest.mid,
+    CASE WHEN i.item_id = 13190 THEN 0
+         ELSE LEAST(FLOOR(latest.avg_high * 0.02), 5000000) END        AS ge_tax,
+    latest.avg_high - latest.avg_low
+        - CASE WHEN i.item_id = 13190 THEN 0
+               ELSE LEAST(FLOOR(latest.avg_high * 0.02), 5000000) END  AS margin,
+    (latest.avg_high - latest.avg_low
+        - CASE WHEN i.item_id = 13190 THEN 0
+               ELSE LEAST(FLOOR(latest.avg_high * 0.02), 5000000) END)
+        / NULLIF(latest.avg_low, 0) * 100                              AS roi_pct,
+    (latest.avg_high - latest.avg_low
+        - CASE WHEN i.item_id = 13190 THEN 0
+               ELSE LEAST(FLOOR(latest.avg_high * 0.02), 5000000) END)
+        * i.buy_limit                                                  AS profit_per_limit,
+    vol.volume_24h,
+    vol.gp_traded_24h
+FROM items i
+JOIN (
+    SELECT item_id, ts, avg_high, avg_low, mid,
+           ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY ts DESC) AS rn
+    FROM v_hourly
+    WHERE mid IS NOT NULL
+      AND ts >= UTC_TIMESTAMP() - INTERVAL 2 DAY
+) latest ON latest.item_id = i.item_id AND latest.rn = 1
+LEFT JOIN (
+    SELECT item_id,
+           SUM(volume)       AS volume_24h,
+           SUM(mid * volume) AS gp_traded_24h
+    FROM v_hourly
+    WHERE ts >= UTC_TIMESTAMP() - INTERVAL 24 HOUR
+    GROUP BY item_id
+) vol ON vol.item_id = i.item_id
+WHERE i.is_tracked = 1;
+
+
+-- ---------------------------------------------------------------------
+-- v_movers : price change over 24 hours and over 7 days
+-- ---------------------------------------------------------------------
+-- 24h change: average mid of the last 3 finished hours vs the same
+-- 3 hours yesterday. Averaging 3 hours instead of comparing single
+-- hours smooths out one odd trade making an item look like it moved.
+--
+-- 7d change: the newest daily row vs the daily row 7 days before it.
+-- "Newest" is found from the data (MAX(day)) rather than assumed to be
+-- yesterday, so this still works if a rollup is running late.
+--
+-- AVG(CASE WHEN ... THEN mid END) is "conditional aggregation": it
+-- averages only the rows matching the condition, which lets one pass
+-- over the data produce both the "now" and "then" numbers.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_movers AS
+SELECT
+    l.item_id,
+    l.name,
+    l.icon,
+    l.mid,
+    l.volume_24h,
+    h.mid_now,
+    h.mid_24h_ago,
+    (h.mid_now / NULLIF(h.mid_24h_ago, 0) - 1) * 100 AS change_24h_pct,
+    d.mid_latest_day,
+    d.mid_7d_ago,
+    (d.mid_latest_day / NULLIF(d.mid_7d_ago, 0) - 1) * 100 AS change_7d_pct
+FROM v_item_latest l
+LEFT JOIN (
+    SELECT item_id,
+        AVG(CASE WHEN ts >= UTC_TIMESTAMP() - INTERVAL 4 HOUR THEN mid END) AS mid_now,
+        AVG(CASE WHEN ts >= UTC_TIMESTAMP() - INTERVAL 28 HOUR
+                  AND ts <  UTC_TIMESTAMP() - INTERVAL 25 HOUR THEN mid END) AS mid_24h_ago
+    FROM v_hourly
+    WHERE ts >= UTC_TIMESTAMP() - INTERVAL 28 HOUR
+    GROUP BY item_id
+) h ON h.item_id = l.item_id
+LEFT JOIN (
+    SELECT v.item_id,
+        AVG(CASE WHEN v.day = m.latest_day THEN v.mid END)                    AS mid_latest_day,
+        AVG(CASE WHEN v.day = m.latest_day - INTERVAL 7 DAY THEN v.mid END)   AS mid_7d_ago
+    FROM v_daily v
+    CROSS JOIN (SELECT MAX(day) AS latest_day FROM price_daily) m
+    WHERE v.day IN (m.latest_day, m.latest_day - INTERVAL 7 DAY)
+    GROUP BY v.item_id
+) d ON d.item_id = l.item_id;
+
+
+-- ---------------------------------------------------------------------
+-- v_volatility_30d : how jumpy each item's price is
+-- ---------------------------------------------------------------------
+-- Step 1 (inside): each day's % change from the day before, using LAG.
+-- Step 2 (outside): STDDEV_POP of those daily changes. Standard
+-- deviation measures spread: a small number means the price creeps
+-- along steadily, a big number means it lurches around.
+-- avg_abs_move_pct is the plain-English version: on a typical day,
+-- how far does it move either way?
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_volatility_30d AS
+SELECT
+    r.item_id,
+    i.name,
+    i.icon,
+    COUNT(r.daily_return)             AS days_measured,
+    STDDEV_POP(r.daily_return) * 100  AS volatility_pct,
+    AVG(ABS(r.daily_return)) * 100    AS avg_abs_move_pct
+FROM (
+    SELECT item_id, day,
+           mid / NULLIF(LAG(mid) OVER (PARTITION BY item_id ORDER BY day), 0) - 1 AS daily_return
+    FROM v_daily
+    WHERE day >= UTC_DATE() - INTERVAL 31 DAY
+) r
+JOIN items i ON i.item_id = r.item_id AND i.is_tracked = 1
+GROUP BY r.item_id, i.name, i.icon;
+
+
+-- ---------------------------------------------------------------------
+-- v_update_impact : what each game update did to each item's price
+-- ---------------------------------------------------------------------
+-- For every post with category 'Game Updates', compare each item's
+-- average daily mid price:
+--   BEFORE = the 2 days before the update day
+--   AFTER  = the 2 days after the update day
+-- The update day itself is left out, because updates go live part way
+-- through the day, so that day is a mix of before and after.
+--
+-- Rows only appear once both sides have data, so very recent updates
+-- show up 2 days later.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_update_impact AS
+SELECT
+    w.update_id,
+    w.title,
+    w.update_day,
+    w.item_id,
+    i.name,
+    i.icon,
+    w.mid_before,
+    w.mid_after,
+    (w.mid_after / NULLIF(w.mid_before, 0) - 1) * 100       AS price_change_pct,
+    w.volume_before,
+    w.volume_after,
+    (w.volume_after / NULLIF(w.volume_before, 0) - 1) * 100 AS volume_change_pct
+FROM (
+    SELECT
+        u.update_id,
+        u.title,
+        DATE(u.published_at) AS update_day,
+        d.item_id,
+        AVG(CASE WHEN d.day < DATE(u.published_at) THEN d.mid END)    AS mid_before,
+        AVG(CASE WHEN d.day > DATE(u.published_at) THEN d.mid END)    AS mid_after,
+        SUM(CASE WHEN d.day < DATE(u.published_at) THEN d.volume END) AS volume_before,
+        SUM(CASE WHEN d.day > DATE(u.published_at) THEN d.volume END) AS volume_after
+    FROM game_updates u
+    JOIN v_daily d
+      ON d.day BETWEEN DATE(u.published_at) - INTERVAL 2 DAY
+                   AND DATE(u.published_at) + INTERVAL 2 DAY
+    WHERE u.category = 'Game Updates'
+    GROUP BY u.update_id, u.title, DATE(u.published_at), d.item_id
+) w
+JOIN items i ON i.item_id = w.item_id AND i.is_tracked = 1
+WHERE w.mid_before IS NOT NULL
+  AND w.mid_after IS NOT NULL;
+
+
+-- ---------------------------------------------------------------------
+-- v_update_top_movers : the 10 biggest movers after each update
+-- ---------------------------------------------------------------------
+-- ROW_NUMBER() restarts at 1 for each update (PARTITION BY update_id)
+-- and counts down from the biggest move. ABS() so big drops rank
+-- alongside big rises.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_update_top_movers AS
+SELECT *
+FROM (
+    SELECT
+        ui.*,
+        ROW_NUMBER() OVER (PARTITION BY ui.update_id
+                           ORDER BY ABS(ui.price_change_pct) DESC) AS move_rank
+    FROM v_update_impact ui
+) ranked
+WHERE move_rank <= 10;
+
+
+-- ---------------------------------------------------------------------
+-- v_flags_detail : flags with the item name and update title attached
+-- ---------------------------------------------------------------------
+-- The flags table stores IDs only (that's normalisation: each fact
+-- stored once). This view joins the readable names back on for the
+-- dashboard. LEFT JOIN on game_updates because most flags don't have
+-- an update linked.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_flags_detail AS
+SELECT
+    f.flag_id,
+    f.ts,
+    f.flag_type,
+    f.item_id,
+    i.name,
+    i.icon,
+    f.metric_value,
+    f.baseline,
+    f.score,
+    f.update_id,
+    u.title        AS update_title,
+    u.published_at AS update_published_at
+FROM flags f
+JOIN items i ON i.item_id = f.item_id
+LEFT JOIN game_updates u ON u.update_id = f.update_id;
+
+
+-- ---------------------------------------------------------------------
+-- v_pipeline_health : is the data collection working?
+-- ---------------------------------------------------------------------
+-- One row per job: when it last ran, whether that run worked, when it
+-- last succeeded, and its record over the last 24 hours.
+-- SUM(condition) counts the rows where the condition is true, because
+-- MySQL treats true as 1 and false as 0.
+-- The last_status subquery is "correlated": it runs once per job,
+-- using that row's job_name, to find that job's newest run.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_pipeline_health AS
+SELECT
+    r.job_name,
+    MAX(r.started_at) AS last_run_at,
+    (SELECT r2.status FROM collector_runs r2
+      WHERE r2.job_name = r.job_name
+      ORDER BY r2.started_at DESC, r2.run_id DESC LIMIT 1)            AS last_status,
+    MAX(CASE WHEN r.status = 'success' THEN r.finished_at END)        AS last_success_at,
+    SUM(r.started_at >= UTC_TIMESTAMP() - INTERVAL 24 HOUR)           AS runs_24h,
+    SUM(r.started_at >= UTC_TIMESTAMP() - INTERVAL 24 HOUR
+        AND r.status = 'failed')                                      AS failures_24h
+FROM collector_runs r
+GROUP BY r.job_name;
