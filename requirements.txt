@@ -12,3 +12,5 @@ certifi>=2024.2.2
 python-dotenv>=1.0
 # Makes web requests to the OSRS Wiki prices API (used from batch 2).
 requests>=2.31
+# Reads HTML pages (world list, wiki) so we can pull data out of them.
+beautifulsoup4>=4.12

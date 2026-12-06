@@ -1,5 +1,5 @@
 # =====================================================================
-# hourly.yml : collects GE prices every hour on GitHub's servers
+# hourly.yml : collects GE prices and player counts every hour
 # =====================================================================
 # GitHub Actions reads any .yml file in .github/workflows/ and runs it
 # when its trigger fires. Each run gets a brand new Linux machine,
@@ -10,7 +10,7 @@
 # to what, like Python. "key: value" pairs, and "- item" for lists.
 # =====================================================================
 
-name: Hourly price collector
+name: Hourly collector
 
 on:
   # ---- Trigger 1: a timer ----
@@ -85,3 +85,12 @@ jobs:
         env:
           HOURS: ${{ github.event.inputs.hours || '3' }}
         run: python -m tracker.collect_prices --hours "$HOURS"
+
+      # 5. Save the current player count.
+      #    "if: ${{ !cancelled() }}" means: run this step even if the
+      #    price step failed, so one broken source doesn't stop the
+      #    other from collecting. The run still shows red overall if
+      #    either step failed, so you'll still notice.
+      - name: Collect player counts
+        if: ${{ !cancelled() }}
+        run: python -m tracker.collect_players

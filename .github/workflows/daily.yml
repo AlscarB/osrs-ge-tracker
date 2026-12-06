@@ -2,6 +2,7 @@
 # daily.yml : maintenance jobs
 # =====================================================================
 #   Daily   : refresh the item list (new items from game updates)
+#             and save new posts from the OSRS news feed
 #   Weekly  : re-rank the top 300, then backfill history for any items
 #             that just got added
 #
@@ -31,6 +32,7 @@ on:
         type: choice
         options:
           - mapping
+          - news
           - rank_and_backfill
           - all
 
@@ -76,6 +78,13 @@ jobs:
           github.event.schedule == '23 17 * * *' ||
           inputs.job == 'mapping' || inputs.job == 'all'
         run: python -m tracker.collect_mapping
+
+      - name: Collect news posts
+        if: >-
+          !cancelled() && (
+          github.event.schedule == '23 17 * * *' ||
+          inputs.job == 'news' || inputs.job == 'all' )
+        run: python -m tracker.collect_news
 
       - name: Re-rank top items
         if: >-
