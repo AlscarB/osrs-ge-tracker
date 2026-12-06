@@ -27,11 +27,17 @@ scrolls) and computed metric (ehp, ehb) that has a real value. The API
 uses -1 for "unranked / unknown", and those are skipped, so -1 can never
 turn into a fake gain or loss later.
 
-FAILURES
---------
-A player who can't be found (deleted, archived) gets fail_count + 1.
-After 3 misses in a row they're switched off (active = 0). One success
-resets the count. A single bad player never stops the run.
+FAILURES AND RETIREMENT
+-----------------------
+Two ways a player leaves the panel (active = 0):
+  1. MISSING: WOM can't find them, or they're no longer active there
+     (banned, archived). Each miss adds 1 to fail_count, a success
+     resets it, and 3 misses in a row switches them off.
+  2. STALE: they still exist, but WOM hasn't had a new snapshot for
+     them in 30 days (see retire_stale_players below).
+Either way, the daily workflow then runs build_panel, which tops the
+band back up with a new player. Retired players are never picked again.
+A single bad player never stops the run.
 """
 
 from datetime import datetime, timezone
@@ -41,6 +47,7 @@ from tracker.db import get_connection
 from tracker.run_log import JobRun
 
 MAX_FAILS = 3
+STALE_DAYS = 30   # no new WOM snapshot for this long = retired
 
 # The 4 sections of a WOM snapshot, and which field holds the number.
 SECTIONS = {
@@ -73,6 +80,36 @@ def snapshot_rows(player_id: int, snapshot: dict) -> list[tuple]:
                 continue  # -1 = unranked/unknown, never store it
             rows.append((player_id, taken_at, metric[:40], metric_type, value))
     return rows
+
+
+def retire_stale_players(conn) -> int:
+    """
+    Switch off players whose WOM data hasn't changed in STALE_DAYS.
+
+    A player can stop giving us data without disappearing from WOM: they
+    quit, take a break, or just stop using the WOM RuneLite plugin. We
+    can't tell those apart, but either way their stats have stopped
+    updating, so leaving them in would make the panel look like it
+    trains less than it really does.
+
+    This is the same rule build_panel uses when picking players ("WOM
+    updated them recently"), applied over time, so the panel stays
+    consistent. The daily workflow runs build_panel straight after this,
+    which tops the band back up with a fresh player.
+
+    COALESCE(last_snapshot_at, added_at): a player we've never had a
+    snapshot for is judged from the day they were added instead.
+    """
+    with conn.cursor() as cur:
+        cur.execute(
+            "UPDATE tracked_players SET active = 0 "
+            "WHERE active = 1 "
+            "  AND COALESCE(last_snapshot_at, added_at) < UTC_TIMESTAMP() - INTERVAL %s DAY",
+            (STALE_DAYS,),
+        )
+        retired = cur.rowcount
+    conn.commit()
+    return retired
 
 
 def main() -> None:
@@ -141,8 +178,10 @@ def main() -> None:
                     print(f"  {n}/{len(players)} checked: {new_snapshots} new, "
                           f"{unchanged} unchanged, {missing} missing")
 
+            retired = retire_stale_players(conn)
+
         print(f"\nDone. {new_snapshots} new snapshots ({total_rows} rows), "
-              f"{unchanged} unchanged, {missing} not found.")
+              f"{unchanged} unchanged, {missing} not found, {retired} retired as stale.")
         run.rows_written = total_rows
 
 

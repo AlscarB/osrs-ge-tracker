@@ -52,3 +52,13 @@ jobs:
 
       - name: Snapshot panel players
         run: python -m tracker.collect_panel
+
+      # Replace anyone the snapshot step just switched off (missing or
+      # stale). When every band is full this makes no WOM requests at
+      # all, so on a normal day it finishes in seconds. New players get
+      # their first snapshot on the next daily run.
+      # "!cancelled()" = still top up even if the snapshot step failed
+      # part way, since the retirements it did make are already saved.
+      - name: Top up panel
+        if: ${{ !cancelled() }}
+        run: python -m tracker.build_panel
