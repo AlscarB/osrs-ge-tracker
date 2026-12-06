@@ -1,0 +1,59 @@
+# =====================================================================
+# keepalive.yml : stops GitHub from pausing the scheduled collectors
+# =====================================================================
+# GitHub automatically turns OFF scheduled workflows in a public repo
+# after 60 days with no commits. For a project that's "finished" but
+# meant to keep collecting data forever, that would silently stop the
+# whole pipeline.
+#
+# This job runs weekly. If the last commit is 50+ days old, it makes an
+# EMPTY commit (no file changes, just a dated note), which counts as
+# activity and resets the 60-day clock. If you've committed recently,
+# it does nothing.
+#
+# Why weekly and not monthly? This workflow is a scheduled job too, so
+# it's under the same 60-day rule. Running weekly means it always gets
+# a chance to commit somewhere between day 50 and day 57, safely before
+# day 60.
+# =====================================================================
+
+name: Keep alive
+
+on:
+  schedule:
+    # Mondays 03:41 UTC (early afternoon in Melbourne). Any quiet time works.
+    - cron: "41 3 * * 1"
+  workflow_dispatch:
+
+# This job needs permission to push a commit back to the repo.
+# Everything else stays at GitHub's read-only default.
+permissions:
+  contents: write
+
+jobs:
+  keepalive:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Commit if the repo has been quiet for 50+ days
+        run: |
+          # %ct = the last commit's time in Unix seconds
+          last_commit=$(git log -1 --format=%ct)
+          now=$(date +%s)
+          days_quiet=$(( (now - last_commit) / 86400 ))
+          echo "Last commit was ${days_quiet} day(s) ago."
+
+          if [ "$days_quiet" -ge 50 ]; then
+            # Commit as GitHub's built-in bot account, so it's clear in
+            # the history that this wasn't a human change.
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit --allow-empty -m "Keep-alive: repo quiet for ${days_quiet} days"
+            git push
+            echo "Pushed a keep-alive commit."
+          else
+            echo "Recent activity, nothing to do."
+          fi
