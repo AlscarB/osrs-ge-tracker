@@ -61,12 +61,12 @@ jobs:
     steps:
       # 1. Download a copy of the repo onto the fresh machine.
       - name: Check out code
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       # 2. Install Python. cache: pip saves the downloaded packages
       #    between runs, so installing is faster after the first time.
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
