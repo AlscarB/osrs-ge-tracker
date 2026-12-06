@@ -1,0 +1,18 @@
+# Packages for the DASHBOARD only.
+#
+# Why a separate list from the main requirements.txt?
+# The hourly GitHub Actions job installs the main list every run. It
+# doesn't need Streamlit, Plotly or pandas, so keeping them out keeps
+# that job small and quick. Streamlit Cloud looks for a requirements
+# file next to the app's main file first, so it finds this one.
+#
+# Install locally with:  pip install -r dashboard/requirements.txt
+
+streamlit>=1.46
+plotly>=5.20
+pandas>=2.2
+PyMySQL>=1.1
+certifi>=2024.2.2
+# Time zone data, so Melbourne time works on Windows too (Windows has
+# no built-in time zone database for Python to use).
+tzdata>=2024.1

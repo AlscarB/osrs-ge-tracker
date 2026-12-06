@@ -1,0 +1,180 @@
+"""
+Items page: everything about one item.
+
+  - pick any tracked item
+  - its sprite and key facts (buy limit, high alch value)
+  - current buy/sell price, margin after GE tax, 24h volume
+  - a price chart with volume underneath, game updates marked as
+    dotted lines, and flags marked on the price line
+  - that item's flag history
+
+Other pages can link straight to an item with ?item=4151 in the
+address, which st.query_params reads.
+"""
+
+import pandas as pd
+import plotly.graph_objects as go
+import streamlit as st
+from plotly.subplots import make_subplots
+
+from data_access import query
+from osrs_style import (GREEN, MUTED, ORANGE, RED, YELLOW, format_gp,
+                        icon_url, round_gp, to_melbourne)
+
+st.title("Item explorer")
+
+items = query("SELECT item_id, name FROM items WHERE is_tracked = 1 ORDER BY name")
+if items.empty:
+    st.info("No tracked items yet.")
+    st.stop()
+
+# Pre-select the item from the address bar (?item=...) if there is one.
+names = items["name"].tolist()
+ids = items["item_id"].tolist()
+wanted = st.query_params.get("item")
+start = ids.index(int(wanted)) if wanted and wanted.isdigit() and int(wanted) in ids else 0
+
+name = st.selectbox("Item", names, index=start)
+item_id = int(items.loc[items["name"] == name, "item_id"].iloc[0])
+st.query_params["item"] = str(item_id)   # keeps the address shareable
+
+# ---------------------------------------------------------------------
+# Header: sprite, facts, current prices
+# ---------------------------------------------------------------------
+info = query("SELECT examine, members, buy_limit, high_alch, icon FROM items WHERE item_id = %s",
+             (item_id,)).iloc[0]
+latest = query("SELECT * FROM v_item_latest WHERE item_id = %s", (item_id,))
+
+head_icon, head_text = st.columns([1, 12])
+url = icon_url(info["icon"])
+if url:
+    head_icon.image(url, width=56)
+head_text.markdown(f"### {name}")
+# Build the facts line piece by piece, skipping any fact the item
+# doesn't have (some items have no buy limit listed).
+facts = ["Members" if info["members"] else "Free-to-play"]
+if pd.notna(info["buy_limit"]):
+    facts.append(f"Buy limit {int(info['buy_limit']):,} per 4 hours")
+if pd.notna(info["high_alch"]):
+    facts.append(f"High alch {format_gp(info['high_alch'])}")
+head_text.caption(f"{info['examine'] or ''}  \n" + " · ".join(facts))
+
+if not latest.empty:
+    row = latest.iloc[0]
+    m1, m2, m3, m4, m5 = st.columns(5)
+    m1.metric("Buy price", format_gp(row["buy_price"]))
+    m2.metric("Sell price", format_gp(row["sell_price"]))
+    m3.metric("Margin after tax", format_gp(row["margin"]),
+              f"{row['roi_pct']:.2f}% ROI" if pd.notna(row["roi_pct"]) else None)
+    m4.metric("GE tax per item", format_gp(row["ge_tax"]))
+    m5.metric("Traded, 24h", f"{int(row['volume_24h'] or 0):,}")
+
+# ---------------------------------------------------------------------
+# Price chart
+# ---------------------------------------------------------------------
+span = st.radio("Show", ["7 days (hourly)", "3 months (daily)", "1 year (daily)"],
+                index=2, horizontal=True)
+
+if span.startswith("7 days"):
+    prices = query(
+        "SELECT ts AS t, avg_high, avg_low, mid, volume FROM v_hourly "
+        "WHERE item_id = %s AND ts >= UTC_TIMESTAMP() - INTERVAL 7 DAY ORDER BY ts",
+        (item_id,))
+    if not prices.empty:
+        prices["t"] = to_melbourne(prices["t"])
+else:
+    days = 90 if span.startswith("3 months") else 365
+    prices = query(
+        "SELECT day AS t, avg_high, avg_low, mid, volume FROM v_daily "
+        "WHERE item_id = %s AND day >= UTC_DATE() - INTERVAL %s DAY ORDER BY day",
+        (item_id, days))
+    if not prices.empty:
+        prices["t"] = pd.to_datetime(prices["t"]).dt.tz_localize(None)
+
+if prices.empty:
+    st.info("No price history for this period yet.")
+else:
+    start_time = prices["t"].min()
+    # Make the start time comparable with UTC database times.
+    start_utc = (start_time.tz_convert("UTC").tz_localize(None)
+                 if getattr(start_time, "tzinfo", None) else start_time)
+
+    updates = query(
+        "SELECT title, published_at FROM game_updates "
+        "WHERE category = 'Game Updates' AND published_at >= %s ORDER BY published_at",
+        (start_utc.to_pydatetime(),))
+    item_flags = query(
+        "SELECT ts, flag_type, score FROM flags WHERE item_id = %s AND ts >= %s",
+        (item_id, start_utc.to_pydatetime()))
+
+    # Two stacked charts sharing one time axis: price on top (bigger),
+    # volume underneath.
+    fig = make_subplots(rows=2, cols=1, shared_xaxes=True,
+                        row_heights=[0.72, 0.28], vertical_spacing=0.04)
+
+    fig.add_trace(go.Scatter(x=prices["t"], y=prices["avg_high"], name="Sell (high)",
+                             line=dict(color=GREEN, width=1), opacity=0.6), row=1, col=1)
+    fig.add_trace(go.Scatter(x=prices["t"], y=prices["avg_low"], name="Buy (low)",
+                             line=dict(color=RED, width=1), opacity=0.6), row=1, col=1)
+    fig.add_trace(go.Scatter(x=prices["t"], y=prices["mid"], name="Mid price",
+                             line=dict(color=YELLOW, width=2)), row=1, col=1)
+    fig.add_trace(go.Bar(x=prices["t"], y=prices["volume"], name="Volume",
+                         marker_color=ORANGE, opacity=0.7), row=2, col=1)
+
+    # Game updates: a dotted line each, plus a hoverable marker at the
+    # top so you can read the update's title.
+    if not updates.empty:
+        upd_times = (to_melbourne(updates["published_at"]) if span.startswith("7 days")
+                     else pd.to_datetime(updates["published_at"]).dt.normalize())
+        for t in upd_times:
+            fig.add_vline(x=t, line=dict(color=MUTED, dash="dot", width=1))
+        fig.add_trace(go.Scatter(
+            x=upd_times, y=[prices["mid"].max() * 1.04] * len(updates), mode="markers",
+            marker=dict(symbol="triangle-down", size=10, color=MUTED),
+            name="Game update", text=updates["title"], hovertemplate="%{text}<extra></extra>",
+        ), row=1, col=1)
+
+    # Flags: markers sitting on the mid price line on the flagged day.
+    if not item_flags.empty:
+        flag_times = (to_melbourne(item_flags["ts"]) if span.startswith("7 days")
+                      else pd.to_datetime(item_flags["ts"]).dt.normalize())
+        lookup = prices.set_index("t")["mid"]
+        flag_y = [lookup.asof(t) if t >= lookup.index.min() else None for t in flag_times]
+        labels = item_flags["flag_type"].str.replace("_", " ").str.capitalize() + \
+            " (score " + item_flags["score"].round(1).astype(str) + ")"
+        fig.add_trace(go.Scatter(
+            x=flag_times, y=flag_y, mode="markers", name="Flag",
+            marker=dict(symbol="star", size=12, color=ORANGE, line=dict(color=YELLOW, width=1)),
+            text=labels, hovertemplate="%{text}<extra></extra>",
+        ), row=1, col=1)
+
+    fig.update_layout(height=520, hovermode="x unified",
+                      legend=dict(orientation="h", y=1.08))
+    fig.update_yaxes(title_text="GP", row=1, col=1)
+    fig.update_yaxes(title_text="Traded", row=2, col=1)
+    st.plotly_chart(fig, width="stretch")
+
+# ---------------------------------------------------------------------
+# Flag history
+# ---------------------------------------------------------------------
+st.subheader("Flags for this item")
+history = query(
+    "SELECT ts, flag_type, score, metric_value, baseline, update_title "
+    "FROM v_flags_detail WHERE item_id = %s ORDER BY ts DESC LIMIT 50", (item_id,))
+if history.empty:
+    st.caption("Nothing unusual detected for this item yet.")
+else:
+    history["update_title"] = history["update_title"].fillna("-")
+    history = round_gp(history, ["metric_value", "baseline"])
+    history["when"] = to_melbourne(history["ts"]).dt.strftime("%d %b %Y %H:%M")
+    st.dataframe(
+        history[["when", "flag_type", "score", "metric_value", "baseline", "update_title"]],
+        column_config={
+            "when": "When", "flag_type": "Type",
+            "score": st.column_config.NumberColumn("Score", format="%.1f"),
+            "metric_value": st.column_config.NumberColumn("Seen", format="localized"),
+            "baseline": st.column_config.NumberColumn("Normal", format="localized"),
+            "update_title": "Lines up with update",
+        },
+        hide_index=True, width="stretch",
+    )

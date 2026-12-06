@@ -1,0 +1,17 @@
+# Streamlit settings, read automatically when the dashboard starts.
+# Streamlit looks for this file in a ".streamlit" folder in the folder
+# you run it from, which is the project's top folder. Streamlit Cloud
+# reads it from the same place in the repo.
+
+[theme]
+# Start from the dark theme, then swap in OSRS colours.
+base = "dark"
+primaryColor = "#ff981f"              # buttons, sliders, selected tabs
+backgroundColor = "#2b2219"           # page background
+secondaryBackgroundColor = "#3e3326"  # input boxes, panels
+textColor = "#e8d9b5"                 # parchment text
+font = "sans serif"
+
+[client]
+# Hide the developer-only menu items from visitors.
+toolbarMode = "viewer"
