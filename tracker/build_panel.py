@@ -70,11 +70,39 @@ def is_usable(player: dict, cutoff: datetime) -> bool:
     return updated >= cutoff
 
 
+def save_picks(picks: list[dict], page: list[dict], offset: int, band: str) -> int:
+    """
+    Save one page's picked players using a fresh, short connection.
+
+    The connection is opened only for this quick write and then closed.
+    We never keep one open while talking to WOM, because rate-limit
+    pauses can last half an hour and TiDB Cloud closes idle connections
+    (that exact crash happened in collect_panel.py).
+    """
+    added = 0
+    with get_connection() as conn:
+        with conn.cursor() as cur:
+            for p in picks:
+                # The page started at "offset", so the player's rank is
+                # roughly offset + their position on the page + 1.
+                approx_rank = offset + page.index(p) + 1
+                cur.execute(
+                    "INSERT IGNORE INTO tracked_players "
+                    "(wom_id, username, rank_band, ehp_rank_at_pick) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (p["id"], p["username"][:20], band, approx_rank),
+                )
+                added += cur.rowcount
+        conn.commit()
+    return added
+
+
 def main() -> None:
     rng = random.Random()
     cutoff = datetime.now(timezone.utc) - timedelta(days=FRESH_DAYS)
 
     with JobRun("build_panel") as run:
+        # Short connection: read the current state, then close it.
         with get_connection() as conn:
             with conn.cursor() as cur:
                 cur.execute(
@@ -82,56 +110,46 @@ def main() -> None:
                     "WHERE active = 1 GROUP BY rank_band"
                 )
                 have = {row["rank_band"]: row["n"] for row in cur.fetchall()}
+                # Every player ever picked, including retired ones, so a
+                # retired player is never picked again.
                 cur.execute("SELECT wom_id FROM tracked_players")
                 known_ids = {row["wom_id"] for row in cur.fetchall()}
 
-            added_total = 0
-            for band, lo, hi in BANDS:
-                needed = PER_BAND - have.get(band, 0)
-                if needed <= 0:
-                    print(f"{band}: already full ({have[band]} players)")
+        added_total = 0
+        for band, lo, hi in BANDS:
+            needed = PER_BAND - have.get(band, 0)
+            if needed <= 0:
+                print(f"{band}: already full ({have[band]} players)")
+                continue
+            print(f"{band}: need {needed} more players")
+
+            added, pages, empty_pages = 0, 0, 0
+            while added < needed and pages < MAX_PAGES_PER_BAND:
+                pages += 1
+                offset = rng.randrange(lo, hi - PAGE_SIZE)
+                page = wom.get_leaderboard_page(offset, PAGE_SIZE)   # no connection open
+                if not page:
+                    # The leaderboard doesn't go this deep. Learn from
+                    # it: shrink the band's range so later random picks
+                    # only land where players actually exist.
+                    hi = offset
+                    empty_pages += 1
+                    if hi - lo <= PAGE_SIZE or empty_pages >= 30:
+                        print(f"  {band}: WOM's leaderboard ends around rank {offset:,}, stopping band")
+                        break
                     continue
-                print(f"{band}: need {needed} more players")
 
-                added, pages, empty_pages = 0, 0, 0
-                while added < needed and pages < MAX_PAGES_PER_BAND:
-                    pages += 1
-                    offset = rng.randrange(lo, hi - PAGE_SIZE)
-                    page = wom.get_leaderboard_page(offset, PAGE_SIZE)
-                    if not page:
-                        # The leaderboard doesn't go this deep. Learn from
-                        # it: shrink the band's range so later random picks
-                        # only land where players actually exist.
-                        hi = offset
-                        empty_pages += 1
-                        if hi - lo <= PAGE_SIZE or empty_pages >= 30:
-                            print(f"  {band}: WOM's leaderboard ends around rank {offset:,}, stopping band")
-                            break
-                        continue
+                usable = [p for p in page if is_usable(p, cutoff) and p["id"] not in known_ids]
+                picks = rng.sample(usable, min(PER_PAGE_PICKS, len(usable), needed - added))
+                if picks:
+                    added += save_picks(picks, page, offset, band)   # quick write
+                    known_ids.update(p["id"] for p in picks)
 
-                    usable = [p for p in page if is_usable(p, cutoff) and p["id"] not in known_ids]
-                    picks = rng.sample(usable, min(PER_PAGE_PICKS, len(usable), needed - added))
+                if pages % 10 == 0:
+                    print(f"  {band}: {added}/{needed} after {pages} pages")
 
-                    with conn.cursor() as cur:
-                        for i, p in enumerate(picks):
-                            # This page started at "offset", so the player's
-                            # rank is roughly offset + their position + 1.
-                            approx_rank = offset + page.index(p) + 1
-                            cur.execute(
-                                "INSERT IGNORE INTO tracked_players "
-                                "(wom_id, username, rank_band, ehp_rank_at_pick) "
-                                "VALUES (%s, %s, %s, %s)",
-                                (p["id"], p["username"][:20], band, approx_rank),
-                            )
-                            known_ids.add(p["id"])
-                            added += cur.rowcount
-                    conn.commit()  # save as we go, so a crash keeps progress
-
-                    if pages % 10 == 0:
-                        print(f"  {band}: {added}/{needed} after {pages} pages")
-
-                print(f"  {band}: added {added} players from {pages} pages")
-                added_total += added
+            print(f"  {band}: added {added} players from {pages} pages")
+            added_total += added
 
         print(f"\nPanel done. {added_total} players added.")
         run.rows_written = added_total
