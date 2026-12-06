@@ -1,0 +1,54 @@
+# =====================================================================
+# panel.yml : daily player panel snapshot from Wise Old Man
+# =====================================================================
+# Reads the latest stats for every panel player once a day.
+#
+# Without a WOM API key this takes about 2 hours, because WOM allows
+# 500 requests an hour without one and the panel is ~1,000 players.
+# GitHub allows jobs up to 6 hours, so that's fine, just slow. Add a
+# WOM_API_KEY secret and it drops to about 12 minutes automatically.
+# =====================================================================
+
+name: Daily player panel
+
+on:
+  schedule:
+    # 14:13 UTC = about 1am Melbourne (summer time). Overnight and well
+    # away from the hourly price job's :07 slot.
+    - cron: "13 14 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: player-panel
+  cancel-in-progress: false
+
+jobs:
+  panel:
+    runs-on: ubuntu-latest
+    # Room for the slow no-key run, with headroom.
+    timeout-minutes: 180
+
+    env:
+      TIDB_HOST: ${{ secrets.TIDB_HOST }}
+      TIDB_USER: ${{ secrets.TIDB_USER }}
+      TIDB_PASSWORD: ${{ secrets.TIDB_PASSWORD }}
+      CONTACT: ${{ secrets.CONTACT }}
+      # Optional. If the secret doesn't exist this is just empty, and
+      # wom.py falls back to the slower no-key limits.
+      WOM_API_KEY: ${{ secrets.WOM_API_KEY }}
+
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v6
+
+      - name: Set up Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install packages
+        run: pip install -r requirements.txt
+
+      - name: Snapshot panel players
+        run: python -m tracker.collect_panel

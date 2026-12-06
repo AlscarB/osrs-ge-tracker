@@ -22,6 +22,7 @@ from tracker.run_sql import run_sql_file
 EXPECTED_TABLES = [
     "items", "price_hourly", "price_daily", "player_counts",
     "game_updates", "flags", "collector_runs",
+    "tracked_players", "player_snapshots",
 ]
 
 EXPECTED_VIEWS = [

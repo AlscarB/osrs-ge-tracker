@@ -256,3 +256,80 @@ CREATE TABLE IF NOT EXISTS collector_runs (
     -- "Latest run of each job" is the most common question here.
     INDEX idx_runs_job_started (job_name, started_at)
 );
+
+
+-- =====================================================================
+-- PLAYER TRAINING DATA (added later, from Wise Old Man)
+-- =====================================================================
+-- A fixed PANEL of about 1,000 players, sampled from Wise Old Man's
+-- leaderboard, whose stats we read once a day to see what the player
+-- base is training. The dashboard only ever shows GROUP TOTALS, never
+-- individual players.
+-- =====================================================================
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 8: tracked_players
+-- The panel. One row per sampled player.
+--
+-- wom_id is Wise Old Man's permanent ID for the player. We look players
+-- up by this number rather than by name, so a name change can't break
+-- the panel.
+--
+-- rank_band records which part of the leaderboard the player was
+-- sampled from, so the dashboard can compare very experienced players
+-- with more casual ones.
+--
+-- active / fail_count: if a player can't be found 3 days in a row
+-- (archived, banned, removed), they're switched off instead of being
+-- retried forever.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS tracked_players (
+    player_id         INT UNSIGNED     NOT NULL AUTO_INCREMENT,
+    wom_id            INT UNSIGNED     NOT NULL,
+    username          VARCHAR(20)      NOT NULL,
+    rank_band         ENUM('top_10k', '10k_100k', '100k_500k', '500k_plus') NOT NULL,
+    ehp_rank_at_pick  INT UNSIGNED     NULL,
+    added_at          DATETIME         NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    active            BOOLEAN          NOT NULL DEFAULT 1,
+    fail_count        TINYINT UNSIGNED NOT NULL DEFAULT 0,
+    last_checked_at   DATETIME         NULL,
+    last_snapshot_at  DATETIME         NULL,
+
+    PRIMARY KEY (player_id),
+    UNIQUE KEY uq_players_wom_id (wom_id),
+    INDEX idx_players_band (rank_band, active)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 9: player_snapshots
+-- Raw stats for each panel player, each time Wise Old Man has a NEW
+-- snapshot for them. Kept for 14 days only (a cleanup job in batch B
+-- deletes older rows), because keeping every value forever would fill
+-- the free database. The permanent record is the daily summary table
+-- that batch B adds.
+--
+-- "LONG" FORMAT: one row per player, per snapshot, per metric, instead
+-- of one wide row with 114 columns. Long format means a new skill or
+-- boss added to the game needs NO schema change, it's just a new
+-- metric name. (That's exactly what happened with Sailing.)
+--
+-- value = experience for skills, kill count for bosses, score for
+-- activities (like clue scrolls), and the number for computed metrics
+-- (ehp = efficient hours played, ehb = efficient hours bossed).
+-- Unranked values (-1 from the API) are NOT stored, so they can never
+-- be mistaken for real numbers.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS player_snapshots (
+    player_id     INT UNSIGNED  NOT NULL,
+    snapshot_at   DATETIME      NOT NULL,
+    metric        VARCHAR(40)   NOT NULL,
+    metric_type   ENUM('skill', 'boss', 'activity', 'computed') NOT NULL,
+    value         DECIMAL(16,2) NOT NULL,
+
+    PRIMARY KEY (player_id, snapshot_at, metric),
+    INDEX idx_snapshots_time (snapshot_at),
+    CONSTRAINT fk_snapshots_player
+        FOREIGN KEY (player_id) REFERENCES tracked_players (player_id)
+);

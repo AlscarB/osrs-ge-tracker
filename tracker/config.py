@@ -69,3 +69,14 @@ PRICES_API_BASE = "https://prices.runescape.wiki/api/v2/osrs"
 # The contact goes in .env so it is easy to change in one place.
 CONTACT = _require("CONTACT")
 USER_AGENT = f"osrs-ge-tracker - {CONTACT}"
+
+# ---------------------------------------------------------------------
+# Wise Old Man API settings (player training data)
+# ---------------------------------------------------------------------
+WOM_API_BASE = "https://api.wiseoldman.net/v2"
+
+# OPTIONAL. Without a key, WOM allows 20 requests a minute and 500 an
+# hour. With a free key (requested on the WOM Discord) it's 100 a minute
+# with no hourly cap. tracker/wom.py reads this and paces itself to
+# match, so the code works either way, just faster with a key.
+WOM_API_KEY = (os.getenv("WOM_API_KEY") or "").strip() or None
