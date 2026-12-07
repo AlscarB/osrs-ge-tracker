@@ -53,6 +53,12 @@ jobs:
       - name: Snapshot panel players
         run: python -m tracker.collect_panel
 
+      # Turn the new snapshots into the permanent daily summary, then
+      # delete raw snapshots older than 14 days that are no longer needed.
+      - name: Summarise panel
+        if: ${{ !cancelled() }}
+        run: python -m tracker.summarise_panel
+
       # Replace anyone the snapshot step just switched off (missing or
       # stale). When every band is full this makes no WOM requests at
       # all, so on a normal day it finishes in seconds. New players get

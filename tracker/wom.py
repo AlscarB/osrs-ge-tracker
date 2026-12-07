@@ -69,7 +69,9 @@ def _wait_for_slot() -> None:
             continue
         if PER_HOUR is not None and len(_recent) >= PER_HOUR:
             wait = 3600 - (now - _recent[0]) + 0.1
-            print(f"  Hourly limit reached, waiting {wait / 60:.0f} minutes...")
+            # Show seconds for short waits, so it never says "0 minutes".
+            shown = f"{wait / 60:.0f} minutes" if wait >= 90 else f"{wait:.0f} seconds"
+            print(f"  Hourly limit reached, waiting {shown}...")
             time.sleep(wait)
             continue
 

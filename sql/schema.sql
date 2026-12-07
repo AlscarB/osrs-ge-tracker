@@ -333,3 +333,38 @@ CREATE TABLE IF NOT EXISTS player_snapshots (
     CONSTRAINT fk_snapshots_player
         FOREIGN KEY (player_id) REFERENCES tracked_players (player_id)
 );
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 10: daily_player_gains
+-- The PERMANENT summary of what the panel trained, built from
+-- player_snapshots by sql/summarise_panel.sql. Raw snapshots are only
+-- kept for 14 days, so this table is the long-term record.
+--
+-- One row per day, rank band and metric (skill, boss, activity or
+-- computed). Only GROUP totals are stored here, never individual
+-- players.
+--
+--   players_measured = panel players who had a gain worked out that day
+--                      (including gains of zero)
+--   players_gained   = how many of them gained more than zero
+--   total_gain       = everything they gained added together
+--                      (XP for skills, kills for bosses)
+--
+-- A gain is dated to the day of the LATER snapshot. If a player's two
+-- snapshots are several days apart, the whole gain lands on the later
+-- day, which is why the dashboard shows weekly totals rather than
+-- daily ones.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS daily_player_gains (
+    day               DATE            NOT NULL,
+    rank_band         ENUM('top_10k', '10k_100k', '100k_500k', '500k_plus') NOT NULL,
+    metric            VARCHAR(40)     NOT NULL,
+    metric_type       ENUM('skill', 'boss', 'activity', 'computed') NOT NULL,
+    players_measured  INT UNSIGNED    NOT NULL,
+    players_gained    INT UNSIGNED    NOT NULL,
+    total_gain        DECIMAL(20,2)   NOT NULL,
+
+    PRIMARY KEY (day, rank_band, metric),
+    INDEX idx_gains_metric (metric_type, metric, day)
+);

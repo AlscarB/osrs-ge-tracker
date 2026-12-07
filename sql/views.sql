@@ -308,3 +308,106 @@ SELECT
         AND r.status = 'failed')                                      AS failures_24h
 FROM collector_runs r
 GROUP BY r.job_name;
+
+
+-- =====================================================================
+-- PLAYER TRAINING VIEWS (from the Wise Old Man panel)
+-- =====================================================================
+-- All built on daily_player_gains, which only holds group totals.
+-- "This week" = the last 7 days including today (UTC).
+-- "Last week" = the 7 days before that.
+-- =====================================================================
+
+
+-- ---------------------------------------------------------------------
+-- v_skill_focus_week : which skills the panel trained most
+-- ---------------------------------------------------------------------
+-- share_pct = this skill's slice of ALL skill XP gained this week.
+-- 'overall' is left out, because it's the total of every other skill
+-- and would double count.
+-- SUM(...) OVER () in the outer query is a window function with an
+-- empty window, which means "the total across every row", so each
+-- skill can be divided by the grand total without a second query.
+-- player_days counts a player once per day they trained the skill, so
+-- someone training Slayer on 3 days counts as 3.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_skill_focus_week AS
+SELECT
+    metric,
+    xp_this_week,
+    xp_last_week,
+    player_days_this_week,
+    xp_this_week / NULLIF(SUM(xp_this_week) OVER (), 0) * 100 AS share_pct,
+    xp_last_week / NULLIF(SUM(xp_last_week) OVER (), 0) * 100 AS share_last_week_pct
+FROM (
+    SELECT
+        metric,
+        COALESCE(SUM(CASE WHEN day >= UTC_DATE() - INTERVAL 6 DAY THEN total_gain END), 0) AS xp_this_week,
+        COALESCE(SUM(CASE WHEN day <  UTC_DATE() - INTERVAL 6 DAY THEN total_gain END), 0) AS xp_last_week,
+        COALESCE(SUM(CASE WHEN day >= UTC_DATE() - INTERVAL 6 DAY THEN players_gained END), 0) AS player_days_this_week
+    FROM daily_player_gains
+    WHERE metric_type = 'skill'
+      AND metric <> 'overall'
+      AND day >= UTC_DATE() - INTERVAL 13 DAY
+    GROUP BY metric
+) w;
+
+
+-- ---------------------------------------------------------------------
+-- v_skill_focus_week_by_band : the same, split by rank band
+-- ---------------------------------------------------------------------
+-- PARTITION BY rank_band makes each band's shares add up to 100% on
+-- their own, so you can compare how very experienced and more casual
+-- players split their time.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_skill_focus_week_by_band AS
+SELECT
+    rank_band,
+    metric,
+    xp_this_week,
+    xp_this_week / NULLIF(SUM(xp_this_week) OVER (PARTITION BY rank_band), 0) * 100 AS share_pct
+FROM (
+    SELECT
+        rank_band,
+        metric,
+        COALESCE(SUM(total_gain), 0) AS xp_this_week
+    FROM daily_player_gains
+    WHERE metric_type = 'skill'
+      AND metric <> 'overall'
+      AND day >= UTC_DATE() - INTERVAL 6 DAY
+    GROUP BY rank_band, metric
+) w;
+
+
+-- ---------------------------------------------------------------------
+-- v_boss_focus_week : which bosses the panel killed most
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_boss_focus_week AS
+SELECT
+    metric AS boss,
+    COALESCE(SUM(CASE WHEN day >= UTC_DATE() - INTERVAL 6 DAY THEN total_gain END), 0)     AS kills_this_week,
+    COALESCE(SUM(CASE WHEN day <  UTC_DATE() - INTERVAL 6 DAY THEN total_gain END), 0)     AS kills_last_week,
+    COALESCE(SUM(CASE WHEN day >= UTC_DATE() - INTERVAL 6 DAY THEN players_gained END), 0) AS player_days_this_week
+FROM daily_player_gains
+WHERE metric_type = 'boss'
+  AND day >= UTC_DATE() - INTERVAL 13 DAY
+GROUP BY metric;
+
+
+-- ---------------------------------------------------------------------
+-- v_panel_activity : how much of the panel trained each day
+-- ---------------------------------------------------------------------
+-- Uses the 'overall' skill: a player gained overall XP if they trained
+-- anything at all. active_pct = gained / measured, per day and band.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_panel_activity AS
+SELECT
+    day,
+    rank_band,
+    players_measured,
+    players_gained AS players_active,
+    players_gained / NULLIF(players_measured, 0) * 100 AS active_pct,
+    total_gain AS total_xp
+FROM daily_player_gains
+WHERE metric_type = 'skill'
+  AND metric = 'overall';
