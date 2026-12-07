@@ -34,6 +34,7 @@ pages = [
     st.Page("views/updates.py",  title="Updates",  icon=":material/campaign:"),
     st.Page("views/flipping.py", title="Flipping", icon=":material/currency_exchange:"),
     st.Page("views/players.py",  title="Players",  icon=":material/groups:"),
+    st.Page("views/training.py", title="Training", icon=":material/fitness_center:"),
     st.Page("views/pipeline.py", title="Pipeline", icon=":material/monitor_heart:"),
 ]
 
@@ -43,6 +44,7 @@ st.navigation(pages, position="top").run()
 st.caption(
     "Prices from the [OSRS Wiki Real-time Prices API](https://oldschool.runescape.wiki/w/RuneScape:Real-time_Prices) "
     "(CC BY-NC-SA 3.0). Player counts and news from runescape.com. Item images from the OSRS Wiki. "
+    "Player training stats from [Wise Old Man](https://wiseoldman.net). "
     "Old School RuneScape is a trademark of Jagex Ltd. This project is not affiliated with Jagex. "
     "Times shown in Melbourne time."
 )
