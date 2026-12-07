@@ -16,3 +16,5 @@ certifi>=2024.2.2
 # Time zone data, so Melbourne time works on Windows too (Windows has
 # no built-in time zone database for Python to use).
 tzdata>=2024.1
+# Price forecasting (exponential smoothing), used by dashboard/forecast.py.
+statsmodels>=0.14

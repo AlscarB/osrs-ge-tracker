@@ -8,6 +8,10 @@ Items page: everything about one item.
     dotted lines, and flags marked on the price line
   - that item's flag history
 
+  - an optional 14-day price forecast with a likely range, and an
+    honest check of whether it beats "the price stays the same"
+    (see dashboard/forecast.py for how both work)
+
 Other pages can link straight to an item with ?item=4151 in the
 address, which st.query_params reads.
 """
@@ -17,6 +21,7 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
+import forecast as fc_model
 from data_access import query
 from osrs_style import (GREEN, MUTED, ORANGE, RED, YELLOW, format_gp,
                         icon_url, round_gp, to_melbourne)
@@ -72,8 +77,32 @@ if not latest.empty:
 # ---------------------------------------------------------------------
 # Price chart
 # ---------------------------------------------------------------------
-span = st.radio("Show", ["7 days (hourly)", "3 months (daily)", "1 year (daily)"],
-                index=2, horizontal=True)
+span_col, fc_col = st.columns([3, 1])
+span = span_col.radio("Show", ["7 days (hourly)", "3 months (daily)", "1 year (daily)"],
+                      index=2, horizontal=True)
+# The forecast works on DAILY prices, so it's only offered on daily views.
+show_forecast = (not span.startswith("7 days")) and fc_col.toggle(
+    "Show 14-day forecast", help="A statistical forecast from this item's last year of "
+                                 "daily prices. Not a promise, see the check below the chart.")
+
+
+@st.cache_data(ttl=3600, show_spinner="Working out the forecast...")
+def item_forecast(item_id: int):
+    """
+    Forecast and backtest for one item, kept for an hour per item.
+    Uses a full year of daily prices whichever view is showing, so the
+    forecast is the same whether you're looking at 3 months or 1 year.
+    """
+    history = query(
+        "SELECT day, mid FROM v_daily WHERE item_id = %s "
+        "AND day >= UTC_DATE() - INTERVAL 365 DAY ORDER BY day", (item_id,))
+    if history.empty:
+        return None, None
+    series = pd.Series(history["mid"].to_numpy(), index=pd.to_datetime(history["day"]))
+    return fc_model.forecast(series), fc_model.backtest(series)
+
+
+future, scores = item_forecast(item_id) if show_forecast else (None, None)
 
 if span.startswith("7 days"):
     prices = query(
@@ -148,11 +177,66 @@ else:
             text=labels, hovertemplate="%{text}<extra></extra>",
         ), row=1, col=1)
 
+    # Forecast: the likely range as a shaded band, and the forecast as a
+    # dashed line. Plotly fills a band by drawing the upper edge first
+    # (invisible), then the lower edge with fill="tonexty", meaning
+    # "colour in up to the previous line".
+    if future is not None:
+        fig.add_trace(go.Scatter(
+            x=future.index, y=future["upper"], mode="lines", line=dict(width=0),
+            showlegend=False, hoverinfo="skip"), row=1, col=1)
+        fig.add_trace(go.Scatter(
+            x=future.index, y=future["lower"], mode="lines", line=dict(width=0),
+            fill="tonexty", fillcolor="rgba(255,152,31,0.18)", name="Likely range (80%)",
+            hoverinfo="skip"), row=1, col=1)
+        # Start the dashed line at the last real price so it joins up.
+        line_x = [prices["t"].iloc[-1]] + list(future.index)
+        line_y = [prices["mid"].iloc[-1]] + list(future["forecast"])
+        fig.add_trace(go.Scatter(
+            x=line_x, y=line_y, mode="lines", name="Forecast",
+            line=dict(color=ORANGE, width=2, dash="dash"),
+            hovertemplate="Forecast %{x|%d %b}: %{y:,.0f} GP<extra></extra>"), row=1, col=1)
+
     fig.update_layout(height=520, hovermode="x unified",
                       legend=dict(orientation="h", y=1.08))
+    if future is not None:
+        # Two weeks of forecast is a sliver next to a year of history, so
+        # zoom to the last 3 months plus the forecast. Double-clicking
+        # the chart still zooms back out to everything.
+        fig.update_xaxes(range=[future.index[0] - pd.Timedelta(days=90),
+                                future.index[-1] + pd.Timedelta(days=2)])
     fig.update_yaxes(title_text="GP", row=1, col=1)
     fig.update_yaxes(title_text="Traded", row=2, col=1)
     st.plotly_chart(fig, width="stretch")
+
+    if show_forecast:
+        if future is None:
+            st.caption("Not enough daily history to forecast this item yet (needs about 2 months).")
+        else:
+            last_mid = prices["mid"].iloc[-1]
+            end = future.iloc[-1]
+            f1, f2, f3 = st.columns(3)
+            f1.metric("Forecast in 14 days", format_gp(end["forecast"]),
+                      f"{(end['forecast'] / last_mid - 1) * 100:+.1f}% from now")
+            f2.metric("Likely range (80%)",
+                      f"{format_gp(end['lower'])} to {format_gp(end['upper'])}")
+            if not scores:
+                st.caption("Not enough history yet to test how accurate this forecast is "
+                           "(the check needs about 3 months of daily prices).")
+            else:
+                # Positive = the forecast beat the flat guess by that many
+                # percentage points. Tiny gaps read as "same" rather than
+                # a confusing "-0.0".
+                gap = scores["naive_error"] - scores["model_error"]
+                same = abs(gap) < 0.05
+                gap_text = "same as flat guess" if same else f"{gap:+.1f} pts vs flat guess"
+                f3.metric("Forecast error (backtest)", f"{scores['model_error']:.1f}%", gap_text,
+                          # No green/red arrow when there's no real difference.
+                          delta_color="off" if same else "normal",
+                          help="Average % the forecast was off over 14 days, tested from 4 "
+                               "recent starting points. Compared with simply assuming the "
+                               "price stays the same.")
+                st.caption(fc_model.verdict(scores))
 
 # ---------------------------------------------------------------------
 # Flag history
