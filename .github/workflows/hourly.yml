@@ -20,19 +20,26 @@ on:
   #   - gives the wiki a few minutes to publish the hour that just ended
   #   - :00 is GitHub's busiest moment, when scheduled runs are most
   #     likely to be delayed or dropped
-  # GitHub can still start runs late. That's what the 3 hour look-back
-  # in collect_prices.py is for.
+  #
+  # GitHub's docs warn that scheduled runs can be DELAYED when GitHub is
+  # busy, and some can be DROPPED entirely. In practice that meant some
+  # hours had no run at all. Two defences:
+  #   1. Run TWICE an hour (:07 and :37). If one gets dropped, the other
+  #      usually still happens. Every step is idempotent (safe to repeat),
+  #      so the extra run never creates duplicates.
+  #   2. Look back 6 hours instead of 3 (see HOURS below), so even several
+  #      dropped runs in a row can't leave a gap in the price data.
   schedule:
-    - cron: "7 * * * *"
+    - cron: "7,37 * * * *"
 
   # ---- Trigger 2: a "Run workflow" button on the Actions tab ----
   # Handy for testing, or for a catch-up run after an outage.
   workflow_dispatch:
     inputs:
       hours:
-        description: "Hours to look back (3 normally, up to 168 for catch-up)"
+        description: "Hours to look back (6 normally, up to 168 for catch-up)"
         required: false
-        default: "3"
+        default: "6"
 
 # Only one hourly run at a time. If a run is somehow still going when
 # the next one starts, the new one waits in line instead of both
@@ -80,10 +87,10 @@ jobs:
       #    of being pasted straight into the command. That's a GitHub
       #    security recommendation: pasting user-typed input directly
       #    into a shell command lets someone sneak in extra commands.
-      #    On a timer run there's no input, so it falls back to 3.
+      #    On a timer run there's no input, so it falls back to 6.
       - name: Collect prices
         env:
-          HOURS: ${{ github.event.inputs.hours || '3' }}
+          HOURS: ${{ github.event.inputs.hours || '6' }}
         run: python -m tracker.collect_prices --hours "$HOURS"
 
       # 5. Save the current player count.
