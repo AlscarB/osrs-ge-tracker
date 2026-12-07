@@ -163,8 +163,13 @@ def group_table(group: str):
     g["icon"] = g["metric"].map(skill_icon)
     g["skill"] = g["metric"].map(nice_name)
     g = g.sort_values("share", ascending=False)
+    # Only show "Last week" once there IS a last week. Before that every
+    # cell would just say "None".
+    columns = ["icon", "skill", "share", "share_last", value_this]
+    if not last_total:
+        columns.remove("share_last")
     st.dataframe(
-        g[["icon", "skill", "share", "share_last", value_this]],
+        g[columns],
         column_config={
             "icon": st.column_config.ImageColumn("", width="small"),
             "skill": "Skill",

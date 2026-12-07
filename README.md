@@ -2,7 +2,7 @@
 
 **Live dashboard: [alscar-ge-tracker.streamlit.app](https://alscar-ge-tracker.streamlit.app)**
 
-An automated data pipeline that collects Old School RuneScape's Grand Exchange prices, player counts and game updates every hour, stores them in a cloud MySQL-compatible database, and uses SQL to detect unusual market moves and line them up with the game updates that caused them.
+An automated data pipeline that collects Old School RuneScape's Grand Exchange prices, player counts and game updates every hour, stores them in a cloud MySQL-compatible database, and uses SQL to detect unusual market moves and line them up with the game updates that caused them. A second pipeline follows a panel of 1,000 players every day to show what the player base is training and which bosses they're killing.
 
 It runs entirely on free tiers, with no computer of mine switched on: GitHub Actions collects the data, TiDB Cloud stores it, and Streamlit Community Cloud hosts the dashboard.
 
@@ -17,6 +17,7 @@ It runs entirely on free tiers, with no computer of mine switched on: GitHub Act
 - **Started with a year of history:** a one-off backfill loaded about 105,000 daily price rows and every news post since the start of 2025, so the analysis worked from day one instead of after months of waiting.
 - **Analyses in SQL:** price movers, volatility, flipping margins after the 2% GE tax, and before-and-after comparisons for every game update.
 - **Detects anomalies:** volume spikes (z-scores against each item's previous 7 days) and unusual daily price moves (scaled to each item's own normal volatility), automatically linked to any game update in the 2 days before them.
+- **Follows player training:** every day it reads the stats of a 1,000-player panel from Wise Old Man, works out what each player gained, and stores group totals per skill and boss. The dashboard splits skill focus into combat and non-combat, and compares very experienced players with more casual ones.
 - **Monitors itself:** every job run is logged with its status, row count and any error, and the dashboard has a pipeline health page.
 
 ## What the data found
@@ -29,6 +30,14 @@ A few real results from the first scan of the year's history:
 - **New items crash after launch.** Items released in "The Fractured Archive" (October 2026) fell 57% to 89% in their first days, as early high prices on thin trading gave way to normal supply.
 
 Across the year, detection flagged **442 unusual moves across 300 items**, and **158** of them lined up with a game update.
+
+From the first days of player training data (early, so still a small sample):
+
+- **Combat and non-combat are almost even:** 51% to 49% of all XP, once Hitpoints is left out (it comes automatically with combat, so it would double count).
+- **Sailing, the newest skill, is being grinded hard:** about 157,000 XP per player-day, against about 88,000 for Slayer.
+- **Total kills can mislead.** Brutus was the 3rd most-killed boss but from only 3 player-days, so the dashboard ranks bosses by how many players fought them, not by total kills.
+
+![Training page](docs/screenshots/training.png)
 
 | Item page, with update markers and flags on the chart | Update impact page |
 |---|---|
@@ -44,10 +53,12 @@ flowchart LR
         W["OSRS Wiki prices API"]
         J["runescape.com world list"]
         N["OSRS news feed and wiki update history"]
+        M["Wise Old Man API"]
     end
     subgraph Actions["GitHub Actions (free, scheduled)"]
         H["Hourly: prices, player counts, daily rollup, flag detection"]
         D["Daily: item list, news. Weekly: re-rank top 300, backfill new items"]
+        P["Daily: player panel snapshot, gains summary, cleanup, top-up"]
     end
     DB[("TiDB Cloud (MySQL compatible)")]
     S["Streamlit dashboard"]
@@ -55,8 +66,10 @@ flowchart LR
     J --> H
     W --> D
     N --> D
+    M --> P
     H --> DB
     D --> DB
+    P --> DB
     DB -- "read-only user" --> S
 ```
 
@@ -114,7 +127,7 @@ erDiagram
     }
 ```
 
-Plus `player_counts` (total online per hour) and `collector_runs` (a log of every job run). The full schema, with a comment on every decision, is in [`sql/schema.sql`](sql/schema.sql).
+Plus `player_counts` (total online per hour), `collector_runs` (a log of every job run), and three tables for player training: `tracked_players` (the panel), `player_snapshots` (raw stats, kept 14 days) and `daily_player_gains` (permanent group totals). The full schema, with a comment on every decision, is in [`sql/schema.sql`](sql/schema.sql).
 
 Key decisions:
 
@@ -133,6 +146,18 @@ All the analysis lives in [`sql/views.sql`](sql/views.sql) and [`sql/detect_flag
 - **Adaptive thresholds:** a price move is only flagged if it's bigger than **10% or 3 times that item's own typical daily movement**, whichever is larger. A 10% move is huge for a Twisted bow but a normal Tuesday for a cheap, jumpy item.
 - **Idempotent inserts:** `INSERT ... ON DUPLICATE KEY UPDATE` and `INSERT IGNORE` with unique keys mean every job can safely re-run over overlapping time periods.
 
+### Player training data
+
+**Where it comes from, and where it doesn't.** The obvious source is Jagex's official hiscores, but their `robots.txt` asks automated tools not to access those pages. So this project respects that and uses [Wise Old Man](https://wiseoldman.net) (WOM) instead, which offers an official, documented API for player stats. It only **reads** WOM's existing snapshots: it never triggers WOM's "update player" feature, because that would just mean scraping the hiscores through a middleman.
+
+**The panel.** 1,000 regular accounts, 250 from each of 4 bands of WOM's hours-played leaderboard (top 10k, 10k to 100k, 100k to 500k, and 500k+). Each band is sampled from many random points rather than one block, so the players aren't all near-identical. Players are tracked by WOM's permanent ID, so name changes don't break anything. A player who disappears from WOM (3 days missing) or stops updating (30 days) is retired and automatically replaced.
+
+**From snapshots to gains.** `LAG()` compares each snapshot with the same player's previous one, metric by metric. Gains are skipped when there's no previous value (a player newly ranked in a skill would otherwise look like they gained their whole total in a day), and when they're negative (XP and kills can't go down, so that's bad data).
+
+**A retention policy that never loses a gain.** Raw snapshots are about 60,000 rows a day, so they're only kept for 14 days, and `daily_player_gains` is the permanent record. The catch: a gain needs the snapshot before it, and the summary re-builds the last 3 days to catch late data. Deleting every snapshot over 14 days old would sometimes remove the starting point of a gain that's still being re-calculated, and that gain would silently vanish. So [`sql/cleanup_snapshots.sql`](sql/cleanup_snapshots.sql) only deletes a snapshot once the next one after it is outside the re-build window. A test confirms the totals come out identical before and after cleanup.
+
+**Privacy.** Player names are stored only so the panel knows who to look up. The dashboard only ever shows group totals, never an individual player's activity.
+
 ---
 
 ## Problems I hit and how I fixed them
@@ -149,12 +174,19 @@ Real bugs from building this, and what each one taught me.
 
 **5. Least privilege for the dashboard.** The dashboard connects with its own database user that only has `SELECT` permission. Even if its password leaked, nobody could change or delete data with it.
 
+**6. The same lesson, in a new form.** Problem 2 taught me not to hold an idle database connection. The player panel still broke the rule in a less obvious way: without an API key, it has to pause for about half an hour when it hits WOM's hourly limit, and it kept its database connection open through that pause. TiDB closed it, and the next save failed. The fix was to separate the work: fetch a batch of 25 players from WOM with **no** connection open, then open a fresh connection just long enough to save them. Every snapshot saved before the crash was safe, because each one was committed as it finished.
+
+**7. "Re-run" isn't "run again".** After fixing problem 6, the next attempt failed in exactly the same way. GitHub's "Re-run jobs" button replays the **original commit**, so it was still running the old code. Starting a fresh run with "Run workflow" picked up the fix. The clue was in the traceback: the error pointed to a line that no longer existed in the new version.
+
 ### Known limitations
 
 - Prices are **hourly averages** from the wiki's API, not live order book offers.
 - Update impact compares the 2 days before and after each update, so it shows what **lined up with** an update, not proof that the update **caused** it.
 - New items have no "before" price, and their launch prices are often unstable, so their swings say more about price discovery than about the update itself.
 - Volume spike detection only has 7 days of hourly history from the backfill, so it builds a fuller picture as more hourly data comes in.
+- The player panel is made of players **tracked on Wise Old Man**, who are probably more engaged than the average player. It shows what active players are doing, not everyone.
+- WOM only takes a new snapshot when something updates a player, so a gain can cover several days and is dated to the later snapshot. That's why training is shown as weekly totals, not daily ones.
+- Weekly "players" counts are really **player-days**: someone training Slayer on 3 days counts 3 times. It's still a fair measure of popularity.
 
 ---
 
@@ -168,6 +200,8 @@ I built this project working with Claude (Anthropic's AI assistant) as a pair pr
 - Ran every script against the live database and reported back the output, errors and screenshots. That's how the bugs above were found. The TiDB `INTERVAL` problem and the duplicate news posts only showed up on real data.
 - Ran the diagnostic queries when something looked off. For example, a query showing the raw bytes of the duplicate titles proved one used a dash and the other a pipe, which pinned down the fix.
 - Pushed for the OSRS look with real item sprites, and questioned steps that didn't make sense (like cloning a repo when the files already existed locally).
+- Extended the project with player training, asking how the panel would handle players who go inactive (which led to the automatic retire-and-replace design) and asking for combat and non-combat skills to be shown separately.
+- Requested a Wise Old Man API key, and ran and monitored the long panel jobs, reporting each failure back with its traceback.
 
 **What Claude did:**
 - Wrote the code, with comments explaining every decision in plain language, and delivered it in small batches I could review and run one at a time.
@@ -196,7 +230,15 @@ python -m tracker.rollup_daily --days 8
 python -m tracker.detect_flags --days 365
 ```
 
-For the hourly schedule, add `TIDB_HOST`, `TIDB_USER`, `TIDB_PASSWORD` and `CONTACT` as repository secrets. The workflows in `.github/workflows/` take it from there.
+For player training (optional):
+
+```
+python -m tracker.build_panel        # pick the 1,000-player panel from Wise Old Man
+python -m tracker.collect_panel      # first snapshot (about 2 hours without a WOM key)
+python -m tracker.summarise_panel    # after a second snapshot, work out the gains
+```
+
+For the schedules, add `TIDB_HOST`, `TIDB_USER`, `TIDB_PASSWORD` and `CONTACT` as repository secrets, plus `WOM_API_KEY` if you have one (it cuts the daily panel run from about 2 hours to about 12 minutes). The workflows in `.github/workflows/` take it from there.
 
 For the dashboard:
 
@@ -209,7 +251,7 @@ streamlit run dashboard/app.py
 ### Project layout
 
 ```
-.github/workflows/   hourly collector, daily maintenance, weekly keep-alive
+.github/workflows/   hourly collector, daily maintenance, daily player panel, weekly keep-alive
 sql/                 schema, analysis views, daily rollup, flag detection
 tracker/             Python collectors (one job per file) and shared helpers
 dashboard/           Streamlit app, with one file per page in views/
@@ -222,6 +264,7 @@ docs/screenshots/    images for this README
 
 - Prices and item data: the [OSRS Wiki Real-time Prices API](https://oldschool.runescape.wiki/w/RuneScape:Real-time_Prices). Wiki content is licensed [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/). Item images are loaded from the OSRS Wiki.
 - Player counts and news: the official [Old School RuneScape website](https://oldschool.runescape.com).
+- Player training stats: [Wise Old Man](https://wiseoldman.net), through its public API.
 - Old School RuneScape is a trademark of Jagex Ltd. This project is not affiliated with or endorsed by Jagex.
 
 The code in this repo is released under the [MIT License](LICENSE).
