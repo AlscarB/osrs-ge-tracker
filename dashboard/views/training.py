@@ -1,19 +1,22 @@
 """
 Training page: what is the player base training and killing?
 
-Data comes from the Wise Old Man panel (about 1,000 players sampled
-across 4 rank bands). Only GROUP totals are shown, never individuals.
+Data comes from the Wise Old Man panel:
+  - 1,000 MAINS (regular accounts) in 4 bands by hours played
+  - 750 IRONMEN: 250 each of standard, hardcore and ultimate ironmen
+Only GROUP totals are shown, never individual players.
 
 SECTIONS
-  1. headline stats
+  1. headline stats for the chosen group
   2. combat vs non-combat split, then a table for each
   3. popular bosses (sorted by how many players, not total kills)
-  4. heatmap: how each rank band splits its XP across skills
-  5. daily activity: share of each band that trained each day
+  4. mains vs ironmen: which skills each trains more
+  5. heatmap: how every group splits its XP across skills
+  6. daily activity: share of each group that trained each day
 
 WHY THIS PAGE DOES ITS MATHS IN PANDAS
 --------------------------------------
-Every filter combination (band, hide Hitpoints, share vs players)
+Every filter combination (group, hide Hitpoints, share vs players)
 would need its own SQL view. Instead the page loads the last 14 days
 of daily_player_gains in ONE cached query (only a few thousand rows of
 group totals) and slices it in pandas. The SQL views in views.sql do
@@ -36,19 +39,31 @@ from osrs_style import BG, GREEN, MUTED, ORANGE, YELLOW, format_gp, icon_url
 
 st.title("Player training")
 st.caption(
-    "Based on a panel of about 1,000 players tracked on Wise Old Man, sampled across 4 rank "
-    "bands by hours played. WOM players tend to be more engaged than average, so treat this as "
-    "a view of active players, not everyone. Only group totals are shown. Weeks run in UTC."
+    "Based on a panel of players tracked on Wise Old Man: 1,000 mains sampled across 4 rank "
+    "bands by hours played, plus 250 each of standard, hardcore and ultimate ironmen. WOM "
+    "players tend to be more engaged than average, so treat this as a view of active players, "
+    "not everyone. Only group totals are shown. Weeks run in UTC."
 )
 
 # ---------------------------------------------------------------------
-# Labels
+# Labels and groups
 # ---------------------------------------------------------------------
 # The 7 skills that count towards combat level (the game's own definition).
 COMBAT_SKILLS = {"attack", "strength", "defence", "hitpoints", "ranged", "prayer", "magic"}
 
-BAND_LABELS = {"top_10k": "Top 10k", "10k_100k": "10k to 100k",
-               "100k_500k": "100k to 500k", "500k_plus": "500k+"}
+MAIN_BANDS = {"top_10k": "Top 10k", "10k_100k": "10k to 100k",
+              "100k_500k": "100k to 500k", "500k_plus": "500k+"}
+IRON_BANDS = {"iron_standard": "Ironman", "iron_hardcore": "Hardcore ironman",
+              "iron_ultimate": "Ultimate ironman"}
+ALL_BANDS = {**MAIN_BANDS, **IRON_BANDS}
+
+# The choices in the group picker, and which bands each one covers.
+GROUP_CHOICES = {
+    "All mains": list(MAIN_BANDS),
+    **{f"Mains: {label}": [band] for band, label in MAIN_BANDS.items()},
+    "All ironmen": list(IRON_BANDS),
+    **{label: [band] for band, label in IRON_BANDS.items()},
+}
 
 # WOM metric names that don't title-case into the in-game name.
 NAME_FIXES = {"runecrafting": "Runecraft"}
@@ -64,6 +79,12 @@ def skill_icon(metric: str) -> str | None:
     return icon_url(f"{nice_name(metric)} icon.png")
 
 
+def skill_totals(frame: pd.DataFrame, hide_hp: bool) -> pd.DataFrame:
+    """This week's skill rows only: no 'overall' (it's the sum of the rest)."""
+    s = frame[(frame["metric_type"] == "skill") & (frame["metric"] != "overall")]
+    return s[s["metric"] != "hitpoints"] if hide_hp else s
+
+
 # ---------------------------------------------------------------------
 # Data: one query for the last 14 days of group totals
 # ---------------------------------------------------------------------
@@ -71,7 +92,8 @@ gains = query(
     "SELECT day, rank_band, metric, metric_type, players_measured, players_gained, total_gain "
     "FROM daily_player_gains WHERE day >= UTC_DATE() - INTERVAL 13 DAY"
 )
-panel = query("SELECT COUNT(*) AS n FROM tracked_players WHERE active = 1")
+panel = query("SELECT rank_band, COUNT(*) AS n FROM tracked_players "
+              "WHERE active = 1 GROUP BY rank_band")
 
 if gains.empty:
     st.info("No training data yet. It appears after each panel player has two snapshots.")
@@ -85,7 +107,7 @@ gains["week"] = (gains["day"] >= today - pd.Timedelta(days=6)).map({True: "this"
 # Controls
 # ---------------------------------------------------------------------
 c1, c2, c3 = st.columns([2, 2, 2])
-band_choice = c1.selectbox("Players", ["All bands"] + list(BAND_LABELS.values()))
+group_choice = c1.selectbox("Players", list(GROUP_CHOICES))
 measure = c2.radio("Measure", ["Share of XP", "Players"], horizontal=True,
                    help="Share of XP: how much was trained. Players: how many player-days "
                         "trained it, so one big grinder can't dominate.")
@@ -93,17 +115,13 @@ hide_hp = c3.checkbox("Hide Hitpoints", value=True,
                       help="Hitpoints XP comes automatically with every combat hit, "
                            "so it double counts combat training.")
 
-data = gains
-if band_choice != "All bands":
-    band_key = {v: k for k, v in BAND_LABELS.items()}[band_choice]
-    data = gains[gains["rank_band"] == band_key]
+chosen_bands = GROUP_CHOICES[group_choice]
+data = gains[gains["rank_band"].isin(chosen_bands)]
 
 # ---------------------------------------------------------------------
 # Headline stats
 # ---------------------------------------------------------------------
-skills = data[(data["metric_type"] == "skill") & (data["metric"] != "overall")]
-if hide_hp:
-    skills = skills[skills["metric"] != "hitpoints"]
+skills = skill_totals(data, hide_hp)
 this_week = skills[skills["week"] == "this"]
 
 overall = data[(data["metric"] == "overall") & (data["metric_type"] == "skill")]
@@ -113,14 +131,19 @@ latest = overall[overall["day"] == latest_day]
 active_pct = (latest["players_gained"].sum() / latest["players_measured"].sum() * 100
               if not latest.empty and latest["players_measured"].sum() else None)
 boss_kills = data[(data["metric_type"] == "boss") & (data["week"] == "this")]["total_gain"].sum()
+panel_size = int(panel.loc[panel["rank_band"].isin(chosen_bands), "n"].sum()) if not panel.empty else 0
 
 m1, m2, m3, m4 = st.columns(4)
-m1.metric("Panel players", f"{int(panel.iloc[0]['n']):,}")
+m1.metric("Panel players", f"{panel_size:,}")
 m2.metric("Trained on latest day", f"{active_pct:.0f}%" if active_pct is not None else "-",
           help=f"Share of measured players who gained any XP on {latest_day:%d %b}."
           if pd.notna(latest_day) else None)
 m3.metric("XP gained this week", format_gp(this_week["total_gain"].sum()))
 m4.metric("Boss kills this week", f"{int(boss_kills):,}")
+
+if skills.empty:
+    st.info("No data for this group yet. New groups need two snapshots per player first.")
+    st.stop()
 
 # ---------------------------------------------------------------------
 # Combat vs non-combat
@@ -222,31 +245,81 @@ else:
     )
 
 # ---------------------------------------------------------------------
-# Heatmap: skill focus by rank band (always all bands, for comparison)
+# Mains vs ironmen (always compares the two whole groups)
 # ---------------------------------------------------------------------
-st.subheader("Skill focus by rank band")
-st.caption("Each row is one band's XP this week, split across skills. Rows add up to 100%, "
-           "so you can compare how very experienced and more casual players spend their time.")
-band_skills = gains[(gains["metric_type"] == "skill") & (gains["metric"] != "overall")
-                    & (gains["week"] == "this")]
-if hide_hp:
-    band_skills = band_skills[band_skills["metric"] != "hitpoints"]
+st.subheader("Mains vs ironmen")
+st.caption("Each skill's share of all XP this week, for all mains vs all ironmen. Ironmen "
+           "can't buy from the Grand Exchange, so they gather and make their own supplies. "
+           "Sorted by how much more of their XP ironmen put into each skill.")
+
+this_week_all = skill_totals(gains[gains["week"] == "this"], hide_hp)
+mains = this_week_all[this_week_all["rank_band"].isin(MAIN_BANDS)].groupby("metric")["total_gain"].sum()
+irons = this_week_all[this_week_all["rank_band"].isin(IRON_BANDS)].groupby("metric")["total_gain"].sum()
+
+if mains.sum() == 0 or irons.sum() == 0:
+    st.caption("Needs a week of data from both mains and ironmen. Check back soon.")
+else:
+    compare = pd.DataFrame({
+        "mains": mains / mains.sum() * 100,
+        "irons": irons / irons.sum() * 100,
+    }).fillna(0).reset_index()
+    # Difference in PERCENTAGE POINTS: if mains put 3% of their XP into
+    # Mining and ironmen put 8%, ironmen are +5 points.
+    compare["diff"] = compare["irons"] - compare["mains"]
+    compare["icon"] = compare["metric"].map(skill_icon)
+    compare["skill"] = compare["metric"].map(nice_name)
+    compare = compare.sort_values("diff", ascending=False)
+
+    chart_col, table_col = st.columns([3, 2])
+    with chart_col:
+        ordered = compare.sort_values("diff")
+        fig = go.Figure(go.Bar(
+            x=ordered["diff"], y=ordered["skill"], orientation="h",
+            marker_color=[YELLOW if v > 0 else ORANGE for v in ordered["diff"]],
+            hovertemplate="%{y}: %{x:+.1f} points<extra></extra>",
+        ))
+        fig.update_layout(height=max(360, 22 * len(ordered)),
+                          title="Ironmen minus mains, share of XP (percentage points)")
+        st.plotly_chart(fig, width="stretch")
+    with table_col:
+        st.dataframe(
+            compare[["icon", "skill", "mains", "irons", "diff"]],
+            column_config={
+                "icon": st.column_config.ImageColumn("", width="small"),
+                "skill": "Skill",
+                "mains": st.column_config.NumberColumn("Mains", format="%.1f%%"),
+                "irons": st.column_config.NumberColumn("Ironmen", format="%.1f%%"),
+                "diff": st.column_config.NumberColumn("Difference", format="%+.1f pts"),
+            },
+            hide_index=True, width="stretch",
+            # Tall enough to show every skill without scrolling (same rule
+            # as the combat tables above).
+            height=(len(compare) + 1) * 35 + 3,
+        )
+
+# ---------------------------------------------------------------------
+# Heatmap: skill focus for every group
+# ---------------------------------------------------------------------
+st.subheader("Skill focus by group")
+st.caption("Each row is one group's XP this week, split across skills. Rows add up to 100%, "
+           "so you can compare experienced and casual mains, and each ironman type.")
+band_skills = this_week_all
 if not band_skills.empty:
     grid = band_skills.pivot_table(index="rank_band", columns="metric",
                                    values="total_gain", aggfunc="sum", fill_value=0)
     grid = grid.div(grid.sum(axis=1), axis=0) * 100          # each row -> shares
     order = grid.mean().sort_values(ascending=False).index   # most-trained skills first
-    grid = grid[order].reindex([b for b in BAND_LABELS if b in grid.index])
+    grid = grid[order].reindex([b for b in ALL_BANDS if b in grid.index])
     heat = go.Figure(go.Heatmap(
         z=grid.values,
         x=[nice_name(m) for m in grid.columns],
-        y=[BAND_LABELS[b] for b in grid.index],
+        y=[ALL_BANDS[b] for b in grid.index],
         colorscale=[[0, BG], [0.4, ORANGE], [1, YELLOW]],
         hovertemplate="%{y}, %{x}: %{z:.1f}% of XP<extra></extra>",
         colorbar=dict(title="% of XP"),
     ))
-    heat.update_layout(height=300)
-    heat.update_yaxes(autorange="reversed")   # top band first
+    heat.update_layout(height=120 + 40 * len(grid))
+    heat.update_yaxes(autorange="reversed")   # mains first, then ironmen
     st.plotly_chart(heat, width="stretch")
 
 # ---------------------------------------------------------------------
@@ -259,16 +332,19 @@ if activity.empty:
     st.caption("No activity data yet.")
 else:
     fig = go.Figure()
-    colours = {"top_10k": YELLOW, "10k_100k": ORANGE, "100k_500k": GREEN, "500k_plus": MUTED}
-    for band, label in BAND_LABELS.items():
+    colours = {"top_10k": YELLOW, "10k_100k": ORANGE, "100k_500k": GREEN, "500k_plus": MUTED,
+               "iron_standard": "#c0c0c0", "iron_hardcore": "#ff4040", "iron_ultimate": "#e8d9b5"}
+    for band, label in ALL_BANDS.items():
         b = activity[activity["rank_band"] == band]
         if not b.empty:
             fig.add_trace(go.Scatter(
                 x=pd.to_datetime(b["day"]), y=b["active_pct"], mode="lines+markers", name=label,
-                line=dict(color=colours[band], width=2),
+                # Ironmen dashed, so the two kinds of account are easy to tell apart.
+                line=dict(color=colours[band], width=2,
+                          dash="dash" if band in IRON_BANDS else "solid"),
                 customdata=b["players_measured"],
                 hovertemplate=label + ": %{y:.0f}% trained (%{customdata} measured)<extra></extra>",
             ))
-    fig.update_layout(height=320, title="Share of measured players who gained any XP",
+    fig.update_layout(height=340, title="Share of measured players who gained any XP",
                       yaxis_ticksuffix="%", yaxis_range=[0, 100])
     st.plotly_chart(fig, width="stretch")
