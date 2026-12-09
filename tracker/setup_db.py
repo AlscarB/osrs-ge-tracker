@@ -23,6 +23,7 @@ EXPECTED_TABLES = [
     "items", "price_hourly", "price_daily", "player_counts",
     "game_updates", "flags", "collector_runs",
     "tracked_players", "player_snapshots", "daily_player_gains",
+    "schema_migrations",
 ]
 
 EXPECTED_VIEWS = [

@@ -18,7 +18,18 @@ We split that ranking into 4 bands and pick 250 players from each:
     100k_500k   ranks 100,001 to 500,000
     500k_plus   ranks 500,001 to 2,000,000 more casual players
 
-For each band, we jump to a RANDOM spot in that rank range, read one
+Ironman accounts get 3 more groups of 250, one per type (standard,
+hardcore, ultimate), each sampled across that type's whole leaderboard:
+
+    iron_standard   iron_hardcore   iron_ultimate
+
+That makes 1,750 players in total.
+
+A hardcore ironman who dies becomes a standard ironman on WOM. They stay
+in the iron_hardcore group they were picked into, because the group
+records how the account was sampled, not what it is today.
+
+For each group, we jump to a RANDOM spot in that rank range, read one
 page of 50 players, and keep up to 5 of them that meet our rules. Then
 we jump somewhere else and repeat. Picking a few players from many
 random spots gives a much more representative sample than taking 250
@@ -51,12 +62,24 @@ PAGE_SIZE = 50
 MAX_PAGES_PER_BAND = 150   # give up on a band after this many pages
 FRESH_DAYS = 3
 
-# (band name, first rank offset, last rank offset)
+# (group name, WOM account type, first rank offset, last rank offset)
+#
+# MAINS are split into 4 bands by rank, so experienced and casual
+# players can be compared.
+# IRONMEN are one group per account type, each sampled across that
+# type's WHOLE leaderboard. Their leaderboards are much smaller than the
+# main one, so splitting them further would leave thin groups.
+# The ironman end points are deliberately generous guesses: when a page
+# comes back empty, the builder shrinks the range to where players
+# actually exist (see "Learn from it" below).
 BANDS = [
-    ("top_10k",   0,       10_000),
-    ("10k_100k",  10_000,  100_000),
-    ("100k_500k", 100_000, 500_000),
-    ("500k_plus", 500_000, 2_000_000),
+    ("top_10k",       "regular",  0,       10_000),
+    ("10k_100k",      "regular",  10_000,  100_000),
+    ("100k_500k",     "regular",  100_000, 500_000),
+    ("500k_plus",     "regular",  500_000, 2_000_000),
+    ("iron_standard", "ironman",  0,       1_000_000),
+    ("iron_hardcore", "hardcore", 0,       500_000),
+    ("iron_ultimate", "ultimate", 0,       300_000),
 ]
 
 
@@ -116,7 +139,7 @@ def main() -> None:
                 known_ids = {row["wom_id"] for row in cur.fetchall()}
 
         added_total = 0
-        for band, lo, hi in BANDS:
+        for band, player_type, lo, hi in BANDS:
             needed = PER_BAND - have.get(band, 0)
             if needed <= 0:
                 print(f"{band}: already full ({have[band]} players)")
@@ -127,7 +150,7 @@ def main() -> None:
             while added < needed and pages < MAX_PAGES_PER_BAND:
                 pages += 1
                 offset = rng.randrange(lo, hi - PAGE_SIZE)
-                page = wom.get_leaderboard_page(offset, PAGE_SIZE)   # no connection open
+                page = wom.get_leaderboard_page(offset, PAGE_SIZE, player_type)   # no connection open
                 if not page:
                     # The leaderboard doesn't go this deep. Learn from
                     # it: shrink the band's range so later random picks

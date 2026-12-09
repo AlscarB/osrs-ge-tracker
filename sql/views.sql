@@ -349,6 +349,10 @@ FROM (
     WHERE metric_type = 'skill'
       AND metric <> 'overall'
       AND day >= UTC_DATE() - INTERVAL 13 DAY
+      -- Mains only. Ironmen train very differently (no Grand Exchange),
+      -- so mixing them in would blur both pictures. Each ironman type
+      -- has its own rows in v_skill_focus_week_by_band.
+      AND rank_band NOT LIKE 'iron%'
     GROUP BY metric
 ) w;
 
@@ -356,9 +360,9 @@ FROM (
 -- ---------------------------------------------------------------------
 -- v_skill_focus_week_by_band : the same, split by rank band
 -- ---------------------------------------------------------------------
--- PARTITION BY rank_band makes each band's shares add up to 100% on
+-- PARTITION BY rank_band makes each group's shares add up to 100% on
 -- their own, so you can compare how very experienced and more casual
--- players split their time.
+-- players split their time, and how each ironman type compares.
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE VIEW v_skill_focus_week_by_band AS
 SELECT
@@ -391,6 +395,8 @@ SELECT
 FROM daily_player_gains
 WHERE metric_type = 'boss'
   AND day >= UTC_DATE() - INTERVAL 13 DAY
+  -- Mains only, for the same reason as v_skill_focus_week.
+  AND rank_band NOT LIKE 'iron%'
 GROUP BY metric;
 
 

@@ -276,9 +276,14 @@ CREATE TABLE IF NOT EXISTS collector_runs (
 -- up by this number rather than by name, so a name change can't break
 -- the panel.
 --
--- rank_band records which part of the leaderboard the player was
--- sampled from, so the dashboard can compare very experienced players
--- with more casual ones.
+-- rank_band records which GROUP the player was sampled into:
+--   top_10k / 10k_100k / 100k_500k / 500k_plus = regular ("main")
+--     accounts, by where they sat on the hours-played leaderboard
+--   iron_standard / iron_hardcore / iron_ultimate = ironman accounts
+--     of each type, sampled across that type's whole leaderboard
+-- so the dashboard can compare experienced vs casual players, and mains
+-- vs ironmen. (The ironman values were added later by
+-- sql/migrations/001_iron_groups.sql on the live database.)
 --
 -- active / fail_count: if a player can't be found 3 days in a row
 -- (archived, banned, removed), they're switched off instead of being
@@ -288,7 +293,8 @@ CREATE TABLE IF NOT EXISTS tracked_players (
     player_id         INT UNSIGNED     NOT NULL AUTO_INCREMENT,
     wom_id            INT UNSIGNED     NOT NULL,
     username          VARCHAR(20)      NOT NULL,
-    rank_band         ENUM('top_10k', '10k_100k', '100k_500k', '500k_plus') NOT NULL,
+    rank_band         ENUM('top_10k', '10k_100k', '100k_500k', '500k_plus',
+                           'iron_standard', 'iron_hardcore', 'iron_ultimate') NOT NULL,
     ehp_rank_at_pick  INT UNSIGNED     NULL,
     added_at          DATETIME         NOT NULL DEFAULT CURRENT_TIMESTAMP,
     active            BOOLEAN          NOT NULL DEFAULT 1,
@@ -358,7 +364,8 @@ CREATE TABLE IF NOT EXISTS player_snapshots (
 -- ---------------------------------------------------------------------
 CREATE TABLE IF NOT EXISTS daily_player_gains (
     day               DATE            NOT NULL,
-    rank_band         ENUM('top_10k', '10k_100k', '100k_500k', '500k_plus') NOT NULL,
+    rank_band         ENUM('top_10k', '10k_100k', '100k_500k', '500k_plus',
+                           'iron_standard', 'iron_hardcore', 'iron_ultimate') NOT NULL,
     metric            VARCHAR(40)     NOT NULL,
     metric_type       ENUM('skill', 'boss', 'activity', 'computed') NOT NULL,
     players_measured  INT UNSIGNED    NOT NULL,
@@ -367,4 +374,26 @@ CREATE TABLE IF NOT EXISTS daily_player_gains (
 
     PRIMARY KEY (day, rank_band, metric),
     INDEX idx_gains_metric (metric_type, metric, day)
+);
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 11: schema_migrations
+-- A record of which migration files (sql/migrations/) have been run on
+-- this database, so tracker/migrate.py runs each one exactly once.
+--
+-- WHAT A MIGRATION IS
+-- schema.sql describes the database as it should look for a FRESH
+-- install. But the live database already exists and is full of data,
+-- and "CREATE TABLE IF NOT EXISTS" never changes a table that's already
+-- there. A migration is a small, numbered SQL file that changes the
+-- LIVE database from one version to the next (adding a column, a new
+-- allowed value, and so on). Teams keep them in order so every copy of
+-- the database goes through exactly the same steps.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    filename    VARCHAR(100) NOT NULL,
+    applied_at  DATETIME     NOT NULL DEFAULT CURRENT_TIMESTAMP,
+
+    PRIMARY KEY (filename)
 );

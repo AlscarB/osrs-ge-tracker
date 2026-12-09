@@ -117,14 +117,19 @@ def _get(path: str, params: dict | None = None):
     raise RuntimeError(f"WOM request to {path} kept failing after {MAX_ATTEMPTS} attempts")
 
 
-def get_leaderboard_page(offset: int, limit: int = 50) -> list[dict]:
+def get_leaderboard_page(offset: int, limit: int = 50,
+                         player_type: str = "regular") -> list[dict]:
     """
-    One page of the efficiency (EHP) leaderboard for regular accounts.
+    One page of the efficiency (EHP) leaderboard for one account type.
     EHP = efficient hours played, WOM's estimate of how much someone has
     played. Rank 1 has played the most. offset = how far down to start.
+
+    player_type: WOM's account types: "regular" (a main), "ironman",
+    "hardcore" (hardcore ironman) or "ultimate" (ultimate ironman).
+    Each type has its own separate leaderboard.
     """
     data = _get("/efficiency/leaderboard", {
-        "metric": "ehp", "playerType": "regular", "limit": limit, "offset": offset,
+        "metric": "ehp", "playerType": player_type, "limit": limit, "offset": offset,
     })
     return data or []
 
