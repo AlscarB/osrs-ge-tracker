@@ -2,7 +2,7 @@
 
 **Live dashboard: [alscar-ge-tracker.streamlit.app](https://alscar-ge-tracker.streamlit.app)**
 
-An automated data pipeline that collects Old School RuneScape's Grand Exchange prices, player counts and game updates every hour, stores them in a cloud MySQL-compatible database, and uses SQL to detect unusual market moves and line them up with the game updates that caused them. A second pipeline follows a panel of 1,000 players every day to show what the player base is training and which bosses they're killing.
+An automated data pipeline that collects Old School RuneScape's Grand Exchange prices, player counts and game updates every hour, stores them in a cloud MySQL-compatible database, and uses SQL to detect unusual market moves and line them up with the game updates that caused them. A second pipeline follows a panel of 1,750 players (mains and ironmen) every day to show what the player base is training and which bosses they're killing.
 
 It runs entirely on free tiers, with no computer of mine switched on: GitHub Actions collects the data, TiDB Cloud stores it, and Streamlit Community Cloud hosts the dashboard.
 
@@ -17,7 +17,7 @@ It runs entirely on free tiers, with no computer of mine switched on: GitHub Act
 - **Started with a year of history:** a one-off backfill loaded about 105,000 daily price rows and every news post since the start of 2025, so the analysis worked from day one instead of after months of waiting.
 - **Analyses in SQL:** price movers, volatility, flipping margins after the 2% GE tax, and before-and-after comparisons for every game update.
 - **Detects anomalies:** volume spikes (z-scores against each item's previous 7 days) and unusual daily price moves (scaled to each item's own normal volatility), automatically linked to any game update in the 2 days before them.
-- **Follows player training:** every day it reads the stats of a 1,000-player panel from Wise Old Man, works out what each player gained, and stores group totals per skill and boss. The dashboard splits skill focus into combat and non-combat, and compares very experienced players with more casual ones.
+- **Follows player training:** every day it reads the stats of a 1,750-player panel from Wise Old Man, works out what each player gained, and stores group totals per skill and boss. The dashboard splits skill focus into combat and non-combat, compares very experienced players with more casual ones, and compares mains with each type of ironman.
 - **Monitors itself:** every job run is logged with its status, row count and any error, and the dashboard has a pipeline health page.
 
 ## What the data found
@@ -150,7 +150,7 @@ All the analysis lives in [`sql/views.sql`](sql/views.sql) and [`sql/detect_flag
 
 **Where it comes from, and where it doesn't.** The obvious source is Jagex's official hiscores, but their `robots.txt` asks automated tools not to access those pages. So this project respects that and uses [Wise Old Man](https://wiseoldman.net) (WOM) instead, which offers an official, documented API for player stats. It only **reads** WOM's existing snapshots: it never triggers WOM's "update player" feature, because that would just mean scraping the hiscores through a middleman.
 
-**The panel.** 1,000 regular accounts, 250 from each of 4 bands of WOM's hours-played leaderboard (top 10k, 10k to 100k, 100k to 500k, and 500k+). Each band is sampled from many random points rather than one block, so the players aren't all near-identical. Players are tracked by WOM's permanent ID, so name changes don't break anything. A player who disappears from WOM (3 days missing) or stops updating (30 days) is retired and automatically replaced.
+**The panel.** 1,000 regular accounts, 250 from each of 4 bands of WOM's hours-played leaderboard (top 10k, 10k to 100k, 100k to 500k, and 500k+), plus 250 each of standard, hardcore and ultimate ironmen, sampled from across each type's own leaderboard. Ironmen can't use the Grand Exchange, so comparing them with mains shows how much of mains' training is shaped by being able to buy supplies. Adding the ironman groups needed a change to a live table whose primary key includes the group name, so I added a small migrations system (`tracker/migrate.py`, `sql/migrations/`) and used a copy-and-swap: build a new table, copy every row, swap the names, drop the old one. Each band is sampled from many random points rather than one block, so the players aren't all near-identical. Players are tracked by WOM's permanent ID, so name changes don't break anything. A player who disappears from WOM (3 days missing) or stops updating (30 days) is retired and automatically replaced.
 
 **From snapshots to gains.** `LAG()` compares each snapshot with the same player's previous one, metric by metric. Gains are skipped when there's no previous value (a player newly ranked in a skill would otherwise look like they gained their whole total in a day), and when they're negative (XP and kills can't go down, so that's bad data).
 
@@ -177,6 +177,8 @@ Real bugs from building this, and what each one taught me.
 **6. The same lesson, in a new form.** Problem 2 taught me not to hold an idle database connection. The player panel still broke the rule in a less obvious way: without an API key, it has to pause for about half an hour when it hits WOM's hourly limit, and it kept its database connection open through that pause. TiDB closed it, and the next save failed. The fix was to separate the work: fetch a batch of 25 players from WOM with **no** connection open, then open a fresh connection just long enough to save them. Every snapshot saved before the crash was safe, because each one was committed as it finished.
 
 **7. "Re-run" isn't "run again".** After fixing problem 6, the next attempt failed in exactly the same way. GitHub's "Re-run jobs" button replays the **original commit**, so it was still running the old code. Starting a fresh run with "Run workflow" picked up the fix. The clue was in the traceback: the error pointed to a line that no longer existed in the new version.
+
+**8. "Hourly" wasn't hourly.** GitHub's scheduled workflows are "best effort": they can be delayed or dropped when GitHub is busy. Asking for a run every 30 minutes still only got about two runs a **day**, so player counts had gaps of 8 to 12 hours and the 24-hour price change often had nothing to compare. The fix was to stop relying on GitHub's timer. A free outside timer ([cron-job.org](https://cron-job.org)) now starts the workflow through GitHub's API every hour, using a fine-grained token that can only start workflows on this one repo. GitHub's own schedule stays on as a backup, and each run looks back 12 hours, so the occasional missed run's prices are still filled in. The lesson: a free scheduler is fine for "roughly daily" jobs, but anything that needs to run on time needs a trigger you can rely on.
 
 ### Known limitations
 
@@ -233,12 +235,26 @@ python -m tracker.detect_flags --days 365
 For player training (optional):
 
 ```
-python -m tracker.build_panel        # pick the 1,000-player panel from Wise Old Man
+python -m tracker.migrate            # apply any database changes in sql/migrations/
+python -m tracker.build_panel        # pick the 1,750-player panel from Wise Old Man
 python -m tracker.collect_panel      # first snapshot (about 2 hours without a WOM key)
 python -m tracker.summarise_panel    # after a second snapshot, work out the gains
 ```
 
 For the schedules, add `TIDB_HOST`, `TIDB_USER`, `TIDB_PASSWORD` and `CONTACT` as repository secrets, plus `WOM_API_KEY` if you have one (it cuts the daily panel run from about 2 hours to about 12 minutes). The workflows in `.github/workflows/` take it from there.
+
+### Reliable hourly runs
+
+GitHub's built-in schedule skips most runs (problem 8), so the hourly collector is started from outside:
+
+1. On GitHub, create a **fine-grained personal access token** with access to this repo only and one permission: **Actions: Read and write**.
+2. On [cron-job.org](https://cron-job.org), create a job that runs at minute 7 of every hour:
+   - URL: `https://api.github.com/repos/<you>/osrs-ge-tracker/actions/workflows/hourly.yml/dispatches`
+   - Method: `POST`
+   - Headers: `Authorization: Bearer <token>`, `Accept: application/vnd.github+json`, `Content-Type: application/json`
+   - Body: `{"ref":"main"}`
+
+GitHub replies `204 No Content` when it accepts the request.
 
 For the dashboard:
 

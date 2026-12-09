@@ -22,13 +22,22 @@ on:
   #     likely to be delayed or dropped
   #
   # GitHub's docs warn that scheduled runs can be DELAYED when GitHub is
-  # busy, and some can be DROPPED entirely. In practice that meant some
-  # hours had no run at all. Two defences:
-  #   1. Run TWICE an hour (:07 and :37). If one gets dropped, the other
-  #      usually still happens. Every step is idempotent (safe to repeat),
-  #      so the extra run never creates duplicates.
-  #   2. Look back 6 hours instead of 3 (see HOURS below), so even several
-  #      dropped runs in a row can't leave a gap in the price data.
+  # busy, and some can be DROPPED entirely. In practice it was far worse
+  # than that: even asking for 2 runs an hour, GitHub only ran this
+  # about twice a DAY. So this timer is now only a BACKUP.
+  #
+  # THE MAIN TIMER is cron-job.org, a free outside service. At :07 every
+  # hour it calls GitHub's API and presses the same "Run workflow" button
+  # as Trigger 2 below (see "Reliable hourly runs" in the README). It
+  # logs in with a fine-grained GitHub token that can ONLY start
+  # workflows on this one repo.
+  #
+  # Two more defences, in case runs are still missed:
+  #   1. Every step is idempotent (safe to repeat), so if both timers
+  #      fire, the second run just finds nothing new to save.
+  #   2. Look back 12 hours (see HOURS below), so a missed run's prices
+  #      are filled in by the next one. (Player counts are a live reading
+  #      and can't be filled in later, which is why reliable runs matter.)
   schedule:
     - cron: "7,37 * * * *"
 
@@ -37,9 +46,9 @@ on:
   workflow_dispatch:
     inputs:
       hours:
-        description: "Hours to look back (6 normally, up to 168 for catch-up)"
+        description: "Hours to look back (12 normally, up to 168 for catch-up)"
         required: false
-        default: "6"
+        default: "12"
 
 # Only one hourly run at a time. If a run is somehow still going when
 # the next one starts, the new one waits in line instead of both
@@ -90,7 +99,7 @@ jobs:
       #    On a timer run there's no input, so it falls back to 6.
       - name: Collect prices
         env:
-          HOURS: ${{ github.event.inputs.hours || '6' }}
+          HOURS: ${{ github.event.inputs.hours || '12' }}
         run: python -m tracker.collect_prices --hours "$HOURS"
 
       # 5. Save the current player count.
