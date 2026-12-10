@@ -11,17 +11,35 @@ working, monitored pipeline rather than a one-off data dump:
 import pandas as pd
 import streamlit as st
 
-from data_access import query
+from data_access import prefetch
 from osrs_style import to_melbourne
 
 st.title("Pipeline health")
-st.caption("Collectors run on GitHub Actions: prices, player counts, the daily rollup and "
-           "flag detection every hour, and the item list and news feed daily.")
+st.caption("Collectors run on GitHub Actions, started hourly by an outside timer "
+           "(cron-job.org): prices, player counts, the daily rollup, flag detection and the "
+           "saved update movers every hour, and the item list and news feed daily.")
+
+# All three queries start at once (see data_access.prefetch).
+q = prefetch(
+    health="SELECT * FROM v_pipeline_health ORDER BY job_name",
+    fresh="""
+        SELECT 'Hourly prices' AS data, MAX(ts) AS latest, COUNT(*) AS row_count FROM price_hourly
+        UNION ALL SELECT 'Daily prices', MAX(day), COUNT(*) FROM price_daily
+        UNION ALL SELECT 'Player counts', MAX(ts), COUNT(*) FROM player_counts
+        UNION ALL SELECT 'Game updates', MAX(published_at), COUNT(*) FROM game_updates
+        UNION ALL SELECT 'Flags', MAX(created_at), COUNT(*) FROM flags
+        UNION ALL SELECT 'Update movers (saved)', MAX(refreshed_at), COUNT(*)
+                  FROM update_top_movers
+    """,
+    failures="SELECT job_name, started_at, RIGHT(error_message, 300) AS error "
+             "FROM collector_runs WHERE status = 'failed' ORDER BY started_at DESC LIMIT 10",
+)
 
 # ---------------------------------------------------------------------
 # Job status
 # ---------------------------------------------------------------------
-health = query("SELECT * FROM v_pipeline_health ORDER BY job_name")
+with st.spinner("Loading job status..."):
+    health = q["health"].result()
 if health.empty:
     st.info("No runs logged yet.")
     st.stop()
@@ -46,13 +64,8 @@ st.dataframe(
 # Data freshness
 # ---------------------------------------------------------------------
 st.subheader("Data freshness")
-fresh = query("""
-    SELECT 'Hourly prices' AS data, MAX(ts) AS latest, COUNT(*) AS row_count FROM price_hourly
-    UNION ALL SELECT 'Daily prices', MAX(day), COUNT(*) FROM price_daily
-    UNION ALL SELECT 'Player counts', MAX(ts), COUNT(*) FROM player_counts
-    UNION ALL SELECT 'Game updates', MAX(published_at), COUNT(*) FROM game_updates
-    UNION ALL SELECT 'Flags', MAX(created_at), COUNT(*) FROM flags
-""")
+with st.spinner("Loading data freshness..."):
+    fresh = q["fresh"].result()
 # Show times in Melbourne time, EXCEPT daily prices: those are calendar
 # dates, and converting a date as if it were midnight UTC would wrongly
 # show it as 11am.
@@ -68,10 +81,8 @@ st.dataframe(fresh, column_config={
 # Recent failures
 # ---------------------------------------------------------------------
 st.subheader("Recent failures")
-failures = query(
-    "SELECT job_name, started_at, RIGHT(error_message, 300) AS error "
-    "FROM collector_runs WHERE status = 'failed' ORDER BY started_at DESC LIMIT 10"
-)
+with st.spinner("Loading failures..."):
+    failures = q["failures"].result()
 if failures.empty:
     st.success("No failures logged.")
 else:

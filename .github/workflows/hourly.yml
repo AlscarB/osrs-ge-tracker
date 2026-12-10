@@ -121,3 +121,11 @@ jobs:
       - name: Detect flags
         if: ${{ !cancelled() }}
         run: python -m tracker.detect_flags
+
+      # 8. Re-save the Updates page's top movers (update_top_movers), so
+      #    the page reads a ready-made answer instead of working out the
+      #    slow view v_update_top_movers on every visit. Runs after the
+      #    rollup so it uses the latest daily prices.
+      - name: Refresh update movers
+        if: ${{ !cancelled() }}
+        run: python -m tracker.refresh_update_movers

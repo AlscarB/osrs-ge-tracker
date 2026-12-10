@@ -8,37 +8,52 @@ Market page (home): the quick "what's happening right now" view.
 
 Every number comes from the views in sql/views.sql, so this file is
 mostly "ask a view, show the answer".
+
+LOADING
+All six queries start at once at the top (prefetch, see
+data_access.py). Each section then waits only for its OWN data, so the
+headline numbers appear first while the tables are still loading.
 """
 
 import pandas as pd
 import streamlit as st
 
-from data_access import query
+from data_access import prefetch
 from item_links import item_table
 from osrs_style import add_sprites, round_gp, sprite_column, to_melbourne
 
 st.title("Grand Exchange market")
 
 # ---------------------------------------------------------------------
+# Start every query now. They run in the background while the page
+# draws, and each section below waits only for the ones it needs.
+# ---------------------------------------------------------------------
+q = prefetch(
+    players="SELECT ts, total_players FROM player_counts "
+            "WHERE source = 'world_list' ORDER BY ts DESC LIMIT 25",
+    tracked="SELECT COUNT(*) AS n FROM items WHERE is_tracked = 1",
+    # Count flags by when the MOVE happened (ts), not when the flag was
+    # saved (created_at). The one-off history scan saved a whole year of
+    # flags in one go, so counting by created_at showed all 444 as "new".
+    # Price flags are dated to the start of their day, so "today and
+    # yesterday" (UTC) is used, which always catches the latest daily ones.
+    flags_recent="SELECT COUNT(*) AS n FROM flags WHERE ts >= UTC_DATE() - INTERVAL 1 DAY",
+    last_run="SELECT MAX(finished_at) AS t FROM collector_runs "
+             "WHERE job_name = 'prices_hourly' AND status = 'success'",
+    movers="SELECT item_id, name, icon, mid, volume_24h, change_24h_pct, change_7d_pct "
+           "FROM v_movers",
+    flags="SELECT ts, item_id, name, icon, flag_type, score, update_title "
+          "FROM v_flags_detail ORDER BY ts DESC LIMIT 15",
+)
+
+# ---------------------------------------------------------------------
 # Headline stats
 # ---------------------------------------------------------------------
-players = query(
-    "SELECT ts, total_players FROM player_counts "
-    "WHERE source = 'world_list' ORDER BY ts DESC LIMIT 25"
-)
-tracked = query("SELECT COUNT(*) AS n FROM items WHERE is_tracked = 1")
-# Count flags by when the MOVE happened (ts), not when the flag was
-# saved (created_at). The one-off history scan saved a whole year of
-# flags in one go, so counting by created_at showed all 444 as "new".
-# Price flags are dated to the start of their day, so "today and
-# yesterday" (UTC) is used, which always catches the latest daily ones.
-flags_recent = query(
-    "SELECT COUNT(*) AS n FROM flags WHERE ts >= UTC_DATE() - INTERVAL 1 DAY"
-)
-last_run = query(
-    "SELECT MAX(finished_at) AS t FROM collector_runs "
-    "WHERE job_name = 'prices_hourly' AND status = 'success'"
-)
+with st.spinner("Loading the latest numbers..."):
+    players = q["players"].result()
+    tracked = q["tracked"].result()
+    flags_recent = q["flags_recent"].result()
+    last_run = q["last_run"].result()
 
 c1, c2, c3, c4 = st.columns(4)
 
@@ -69,9 +84,8 @@ else:
 period = st.radio("Price change over", ["24 hours", "7 days"], horizontal=True)
 change_col = "change_24h_pct" if period == "24 hours" else "change_7d_pct"
 
-movers = add_sprites(query(
-    "SELECT item_id, name, icon, mid, volume_24h, change_24h_pct, change_7d_pct FROM v_movers"
-))
+with st.spinner("Loading price changes..."):
+    movers = add_sprites(q["movers"].result())
 
 if movers.empty or movers[change_col].dropna().empty:
     st.info("Not enough history yet for this period. Check back soon.")
@@ -103,10 +117,8 @@ st.subheader("Recent flags")
 st.caption("Unusual volume spikes and big daily price moves, detected by SQL every hour. "
            "Moves within 2 days of a game update are linked to it.")
 
-flags = add_sprites(query(
-    "SELECT ts, item_id, name, icon, flag_type, score, update_title "
-    "FROM v_flags_detail ORDER BY ts DESC LIMIT 15"
-))
+with st.spinner("Loading flags..."):
+    flags = add_sprites(q["flags"].result())
 if flags.empty:
     st.info("No flags yet.")
 else:

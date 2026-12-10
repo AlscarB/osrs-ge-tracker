@@ -397,3 +397,42 @@ CREATE TABLE IF NOT EXISTS schema_migrations (
 
     PRIMARY KEY (filename)
 );
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 12: update_top_movers
+-- A SAVED COPY of the view v_update_top_movers (the 10 items that moved
+-- most around each game update), refreshed every hour by
+-- tracker/refresh_update_movers.py.
+--
+-- WHY A TABLE AND NOT JUST THE VIEW
+-- A view is a saved QUESTION: the database works the answer out again
+-- every time it's asked. This one compares every item's price before
+-- and after every update for a whole year, which took about 6.5
+-- seconds, every time someone opened the Updates page. The answer only
+-- changes when new daily prices arrive, so the hourly job now works it
+-- out once and saves it here. Saving a view's answer like this is
+-- called "materialising" the view. The view stays as the one place the
+-- logic is written, and this table is just its latest answer.
+-- refreshed_at records when that answer was saved.
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS update_top_movers (
+    update_id          INT UNSIGNED     NOT NULL,
+    title              VARCHAR(255)     NOT NULL,
+    update_day         DATE             NOT NULL,
+    item_id            INT UNSIGNED     NOT NULL,
+    name               VARCHAR(100)     NOT NULL,
+    icon               VARCHAR(100)     NULL,
+    mid_before         DOUBLE           NULL,
+    mid_after          DOUBLE           NULL,
+    price_change_pct   DOUBLE           NULL,
+    volume_before      BIGINT           NULL,
+    volume_after       BIGINT           NULL,
+    volume_change_pct  DOUBLE           NULL,
+    move_rank          INT UNSIGNED     NOT NULL,
+    refreshed_at       DATETIME         NOT NULL,
+
+    PRIMARY KEY (update_id, item_id),
+    -- The Updates page lists one update's movers in rank order.
+    INDEX idx_movers_rank (update_id, move_rank)
+);

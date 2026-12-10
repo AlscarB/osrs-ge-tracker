@@ -12,7 +12,7 @@ skipping the update day itself (it's half before, half after).
 import plotly.graph_objects as go
 import streamlit as st
 
-from data_access import query
+from data_access import prefetch, query
 from item_links import item_table
 from osrs_style import GREEN, RED, add_sprites, round_gp, sprite_column
 
@@ -23,11 +23,22 @@ st.caption("Average price for the 2 days before each update vs the 2 days after.
 # ---------------------------------------------------------------------
 # Biggest reactions overall
 # ---------------------------------------------------------------------
+# Start both page-wide queries at once (see data_access.prefetch). The
+# single-update table further down depends on which update is picked,
+# so that one is asked for later.
+q = prefetch(
+    top="SELECT update_day, title, item_id, name, icon, mid_before, mid_after, price_change_pct "
+        "FROM v_update_top_movers ORDER BY ABS(price_change_pct) DESC LIMIT 15",
+    updates="SELECT update_id, title, DATE(published_at) AS day, url FROM game_updates "
+            "WHERE category = 'Game Updates' "
+            "  AND published_at >= (SELECT MIN(day) FROM price_daily) + INTERVAL 2 DAY "
+            "  AND published_at <= UTC_TIMESTAMP() - INTERVAL 3 DAY "
+            "ORDER BY published_at DESC",
+)
+
 st.subheader("Biggest reactions this year")
-top = add_sprites(query(
-    "SELECT update_day, title, item_id, name, icon, mid_before, mid_after, price_change_pct "
-    "FROM v_update_top_movers ORDER BY ABS(price_change_pct) DESC LIMIT 15"
-))
+with st.spinner("Loading the biggest reactions..."):
+    top = add_sprites(q["top"].result())
 if top.empty:
     st.info("No update impacts yet. They appear 2 days after an update.")
     st.stop()
@@ -52,13 +63,8 @@ item_table(
 # One update in detail
 # ---------------------------------------------------------------------
 st.subheader("Look at one update")
-updates = query(
-    "SELECT update_id, title, DATE(published_at) AS day, url FROM game_updates "
-    "WHERE category = 'Game Updates' "
-    "  AND published_at >= (SELECT MIN(day) FROM price_daily) + INTERVAL 2 DAY "
-    "  AND published_at <= UTC_TIMESTAMP() - INTERVAL 3 DAY "
-    "ORDER BY published_at DESC"
-)
+with st.spinner("Loading updates..."):
+    updates = q["updates"].result()
 if updates.empty:
     st.info("No updates with enough price data on both sides yet.")
     st.stop()

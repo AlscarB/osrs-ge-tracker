@@ -14,6 +14,12 @@ Items page: everything about one item.
 
 Other pages can link straight to an item with ?item=4151 in the
 address, which st.query_params reads.
+
+LOADING
+As soon as the item is known, its header and flag-history queries all
+start at once (prefetch, see data_access.py). Once the time range is
+picked, the price, update and flag queries for the chart start
+together too. Each section waits only for its own data.
 """
 
 import pandas as pd
@@ -22,7 +28,7 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import forecast as fc_model
-from data_access import query
+from data_access import prefetch, query
 from osrs_style import (GREEN, MUTED, ORANGE, RED, YELLOW, format_gp,
                         icon_url, round_gp, to_melbourne)
 
@@ -46,9 +52,18 @@ st.query_params["item"] = str(item_id)   # keeps the address shareable
 # ---------------------------------------------------------------------
 # Header: sprite, facts, current prices
 # ---------------------------------------------------------------------
-info = query("SELECT examine, members, buy_limit, high_alch, icon FROM items WHERE item_id = %s",
-             (item_id,)).iloc[0]
-latest = query("SELECT * FROM v_item_latest WHERE item_id = %s", (item_id,))
+# Start everything that only depends on WHICH item: the header facts,
+# current prices, and the flag history at the bottom of the page.
+q = prefetch(
+    info=("SELECT examine, members, buy_limit, high_alch, icon FROM items WHERE item_id = %s",
+          (item_id,)),
+    latest=("SELECT * FROM v_item_latest WHERE item_id = %s", (item_id,)),
+    history=("SELECT ts, flag_type, score, metric_value, baseline, update_title "
+             "FROM v_flags_detail WHERE item_id = %s ORDER BY ts DESC LIMIT 50", (item_id,)),
+)
+with st.spinner("Loading item..."):
+    info = q["info"].result().iloc[0]
+    latest = q["latest"].result()
 
 head_icon, head_text = st.columns([1, 12])
 url = icon_url(info["icon"])
@@ -102,23 +117,46 @@ def item_forecast(item_id: int):
     return fc_model.forecast(series), fc_model.backtest(series)
 
 
-future, scores = item_forecast(item_id) if show_forecast else (None, None)
-
+# The chart needs three things for the chosen time range: prices, game
+# updates and this item's flags. All three start at once.
+#
+# The window start is worked out here in Python, so all three queries
+# can be sent together. (Before, the update and flag queries waited for
+# the prices to come back and used the first price's time instead.)
+now_utc = pd.Timestamp.now(tz="UTC").tz_localize(None)
 if span.startswith("7 days"):
-    prices = query(
-        "SELECT ts AS t, avg_high, avg_low, mid, volume FROM v_hourly "
-        "WHERE item_id = %s AND ts >= UTC_TIMESTAMP() - INTERVAL 7 DAY ORDER BY ts",
-        (item_id,))
-    if not prices.empty:
-        prices["t"] = to_melbourne(prices["t"])
+    # Rounded down to the hour: the start time is part of the query, and
+    # the cache only reuses a result for the exact same query. Without
+    # rounding, the start would change every second and never be reused.
+    window_start = now_utc.floor("h") - pd.Timedelta(days=7)
+    price_sql = ("SELECT ts AS t, avg_high, avg_low, mid, volume FROM v_hourly "
+                 "WHERE item_id = %s AND ts >= UTC_TIMESTAMP() - INTERVAL 7 DAY ORDER BY ts",
+                 (item_id,))
 else:
     days = 90 if span.startswith("3 months") else 365
-    prices = query(
-        "SELECT day AS t, avg_high, avg_low, mid, volume FROM v_daily "
-        "WHERE item_id = %s AND day >= UTC_DATE() - INTERVAL %s DAY ORDER BY day",
-        (item_id, days))
-    if not prices.empty:
-        prices["t"] = pd.to_datetime(prices["t"]).dt.tz_localize(None)
+    window_start = now_utc.normalize() - pd.Timedelta(days=days)
+    price_sql = ("SELECT day AS t, avg_high, avg_low, mid, volume FROM v_daily "
+                 "WHERE item_id = %s AND day >= UTC_DATE() - INTERVAL %s DAY ORDER BY day",
+                 (item_id, days))
+start_param = window_start.to_pydatetime()
+chart_q = prefetch(
+    prices=price_sql,
+    updates=("SELECT title, published_at FROM game_updates "
+             "WHERE category = 'Game Updates' AND published_at >= %s ORDER BY published_at",
+             (start_param,)),
+    item_flags=("SELECT ts, flag_type, score FROM flags WHERE item_id = %s AND ts >= %s",
+                (item_id, start_param)),
+)
+
+# The forecast (if switched on) is worked out here, AFTER the chart
+# queries above have been sent, so the two overlap instead of queueing.
+future, scores = item_forecast(item_id) if show_forecast else (None, None)
+
+with st.spinner("Loading price history..."):
+    prices = chart_q["prices"].result()
+if not prices.empty:
+    prices["t"] = (to_melbourne(prices["t"]) if span.startswith("7 days")
+                   else pd.to_datetime(prices["t"]).dt.tz_localize(None))
 
 if prices.empty:
     st.info("No price history for this period yet.")
@@ -128,13 +166,15 @@ else:
     start_utc = (start_time.tz_convert("UTC").tz_localize(None)
                  if getattr(start_time, "tzinfo", None) else start_time)
 
-    updates = query(
-        "SELECT title, published_at FROM game_updates "
-        "WHERE category = 'Game Updates' AND published_at >= %s ORDER BY published_at",
-        (start_utc.to_pydatetime(),))
-    item_flags = query(
-        "SELECT ts, flag_type, score FROM flags WHERE item_id = %s AND ts >= %s",
-        (item_id, start_utc.to_pydatetime()))
+    updates = chart_q["updates"].result()
+    item_flags = chart_q["item_flags"].result()
+    # An item with less history than the window (e.g. a new item) starts
+    # later than window_start. Keep only updates from its first price
+    # onwards, as before, so the chart doesn't stretch into empty space.
+    if not updates.empty:
+        updates = updates[pd.to_datetime(updates["published_at"]) >= start_utc]
+    if not item_flags.empty:
+        item_flags = item_flags[pd.to_datetime(item_flags["ts"]) >= start_utc]
 
     # Two stacked charts sharing one time axis: price on top (bigger),
     # volume underneath.
@@ -242,9 +282,7 @@ else:
 # Flag history
 # ---------------------------------------------------------------------
 st.subheader("Flags for this item")
-history = query(
-    "SELECT ts, flag_type, score, metric_value, baseline, update_title "
-    "FROM v_flags_detail WHERE item_id = %s ORDER BY ts DESC LIMIT 50", (item_id,))
+history = q["history"].result()
 if history.empty:
     st.caption("Nothing unusual detected for this item yet.")
 else:

@@ -34,7 +34,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from data_access import query
+from data_access import prefetch
 from osrs_style import BG, GREEN, MUTED, ORANGE, YELLOW, format_gp, icon_url
 
 st.title("Player training")
@@ -88,12 +88,20 @@ def skill_totals(frame: pd.DataFrame, hide_hp: bool) -> pd.DataFrame:
 # ---------------------------------------------------------------------
 # Data: one query for the last 14 days of group totals
 # ---------------------------------------------------------------------
-gains = query(
-    "SELECT day, rank_band, metric, metric_type, players_measured, players_gained, total_gain "
-    "FROM daily_player_gains WHERE day >= UTC_DATE() - INTERVAL 13 DAY"
+# All three queries start at once (see data_access.prefetch). The
+# activity chart is at the bottom of the page, so its data is usually
+# ready by the time the page gets there.
+q = prefetch(
+    gains="SELECT day, rank_band, metric, metric_type, players_measured, players_gained, "
+          "total_gain FROM daily_player_gains WHERE day >= UTC_DATE() - INTERVAL 13 DAY",
+    panel="SELECT rank_band, COUNT(*) AS n FROM tracked_players "
+          "WHERE active = 1 GROUP BY rank_band",
+    activity="SELECT day, rank_band, active_pct, players_measured FROM v_panel_activity "
+             "WHERE day >= UTC_DATE() - INTERVAL 30 DAY ORDER BY day",
 )
-panel = query("SELECT rank_band, COUNT(*) AS n FROM tracked_players "
-              "WHERE active = 1 GROUP BY rank_band")
+with st.spinner("Loading training data..."):
+    gains = q["gains"].result()
+    panel = q["panel"].result()
 
 if gains.empty:
     st.info("No training data yet. It appears after each panel player has two snapshots.")
@@ -326,8 +334,8 @@ if not band_skills.empty:
 # Daily activity
 # ---------------------------------------------------------------------
 st.subheader("Daily activity")
-activity = query("SELECT day, rank_band, active_pct, players_measured FROM v_panel_activity "
-                 "WHERE day >= UTC_DATE() - INTERVAL 30 DAY ORDER BY day")
+with st.spinner("Loading daily activity..."):
+    activity = q["activity"].result()
 if activity.empty:
     st.caption("No activity data yet.")
 else:

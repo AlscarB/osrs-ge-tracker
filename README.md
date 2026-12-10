@@ -180,6 +180,12 @@ Real bugs from building this, and what each one taught me.
 
 **8. "Hourly" wasn't hourly.** GitHub's scheduled workflows are "best effort": they can be delayed or dropped when GitHub is busy. Asking for a run every 30 minutes still only got about two runs a **day**, so player counts had gaps of 8 to 12 hours and the 24-hour price change often had nothing to compare. The fix was to stop relying on GitHub's timer. A free outside timer ([cron-job.org](https://cron-job.org)) now starts the workflow through GitHub's API every hour, using a fine-grained token that can only start workflows on this one repo. GitHub's own schedule stays on as a backup, and each run looks back 12 hours, so the occasional missed run's prices are still filled in. The lesson: a free scheduler is fine for "roughly daily" jobs, but anything that needs to run on time needs a trigger you can rely on.
 
+**9. A slow dashboard, measured instead of guessed.** Pages took several seconds to load. Rather than guess, I wrote a timing script (`tracker/time_queries.py`) that times opening a connection, a single round trip, and every view. It showed two separate problems:
+- Opening a connection took about **1 second** (encryption set-up across the ocean to Singapore), but a query on an open connection took about **0.1s**. The dashboard was opening a fresh connection for every query, so a page with 6 queries spent most of its time just connecting. The fix was a small **connection pool** (finished connections are reused), plus running each page's queries **at the same time** in background threads, and drawing each section as soon as its own data arrives. In a test with a simulated slow network, the Market page went from 5.2s to 0.6s.
+- One view, `v_update_top_movers`, took **6.6 seconds**, because it compares every item before and after every update for a year. Every other view took about one round trip. Its answer only changes when new daily prices arrive, so the hourly job now works it out once and saves it into a table (`update_top_movers`), which the Updates page reads instead. This is called **materialising** a view. The refresh clears and refills the table inside one transaction, so visitors never see it half-empty.
+
+The lesson: measure first. The two fixes are completely different, and only one of them was about SQL.
+
 ### Known limitations
 
 - Prices are **hourly averages** from the wiki's API, not live order book offers.
@@ -236,6 +242,7 @@ For player training (optional):
 
 ```
 python -m tracker.migrate            # apply any database changes in sql/migrations/
+python -m tracker.refresh_update_movers   # fill the saved Updates-page table (hourly after this)
 python -m tracker.build_panel        # pick the 1,750-player panel from Wise Old Man
 python -m tracker.collect_panel      # first snapshot (about 2 hours without a WOM key)
 python -m tracker.summarise_panel    # after a second snapshot, work out the gains
