@@ -16,6 +16,7 @@ make per 4-hour window, which is what a flipper actually cares about.
 import streamlit as st
 
 from data_access import query
+from item_links import item_table
 from osrs_style import add_sprites, round_gp, sprite_column
 
 st.title("Flipping finder")
@@ -23,7 +24,7 @@ st.caption("Based on the last hour's AVERAGE buy and sell prices, not live offer
            "so treat it as a shortlist to check in-game. Margins include the 2% GE tax.")
 
 data = add_sprites(query(
-    "SELECT name, icon, members, buy_limit, buy_price, sell_price, ge_tax, margin, "
+    "SELECT item_id, name, icon, members, buy_limit, buy_price, sell_price, ge_tax, margin, "
     "       roi_pct, profit_per_limit, volume_24h FROM v_item_latest"
 ))
 if data.empty:
@@ -51,12 +52,14 @@ shown = shown.sort_values(sort_col, ascending=False)
 
 shown = round_gp(shown, ["buy_price", "sell_price", "margin", "profit_per_limit"])
 st.write(f"{len(shown)} items match.")
-st.dataframe(
-    shown[["sprite", "name", "buy_price", "sell_price", "ge_tax", "margin", "roi_pct",
+item_table(
+    shown[["item_id", "sprite", "name", "buy_price", "sell_price", "ge_tax", "margin", "roi_pct",
            "buy_limit", "profit_per_limit", "volume_24h"]],
+    # The filters change which rows are shown, so the key includes them.
+    # That way a new filter never inherits an old click.
+    key=f"flips_{min_roi}_{min_volume}_{membership}_{sort_by}",
     column_config={
         "sprite": sprite_column(),
-        "name": "Item",
         "buy_price": st.column_config.NumberColumn("Buy at", format="localized"),
         "sell_price": st.column_config.NumberColumn("Sell at", format="localized"),
         "ge_tax": st.column_config.NumberColumn("Tax", format="localized"),
@@ -66,5 +69,5 @@ st.dataframe(
         "profit_per_limit": st.column_config.NumberColumn("Profit per limit", format="localized"),
         "volume_24h": st.column_config.NumberColumn("Traded 24h", format="localized"),
     },
-    hide_index=True, width="stretch", height=600,
+    width="stretch", height=600,
 )

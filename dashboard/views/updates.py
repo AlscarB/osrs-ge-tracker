@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from data_access import query
+from item_links import item_table
 from osrs_style import GREEN, RED, add_sprites, round_gp, sprite_column
 
 st.title("Game update impact")
@@ -24,7 +25,7 @@ st.caption("Average price for the 2 days before each update vs the 2 days after.
 # ---------------------------------------------------------------------
 st.subheader("Biggest reactions this year")
 top = add_sprites(query(
-    "SELECT update_day, title, name, icon, mid_before, mid_after, price_change_pct "
+    "SELECT update_day, title, item_id, name, icon, mid_before, mid_after, price_change_pct "
     "FROM v_update_top_movers ORDER BY ABS(price_change_pct) DESC LIMIT 15"
 ))
 if top.empty:
@@ -32,18 +33,19 @@ if top.empty:
     st.stop()
 
 top = round_gp(top, ["mid_before", "mid_after"])
-st.dataframe(
-    top[["update_day", "title", "sprite", "name", "mid_before", "mid_after", "price_change_pct"]],
+item_table(
+    top[["item_id", "update_day", "title", "sprite", "name", "mid_before", "mid_after",
+         "price_change_pct"]],
+    key="top_reactions",
     column_config={
         "update_day": st.column_config.DateColumn("Date", format="D MMM YYYY"),
         "title": "Update",
         "sprite": sprite_column(),
-        "name": "Item",
         "mid_before": st.column_config.NumberColumn("Before (GP)", format="localized"),
         "mid_after": st.column_config.NumberColumn("After (GP)", format="localized"),
         "price_change_pct": st.column_config.NumberColumn("Change", format="%.1f%%"),
     },
-    hide_index=True, width="stretch",
+    width="stretch",
 )
 
 # ---------------------------------------------------------------------
@@ -68,7 +70,7 @@ if str(picked["url"]).startswith("http"):
     st.markdown(f"[Read the update post]({picked['url']})")
 
 movers = add_sprites(query(
-    "SELECT name, icon, mid_before, mid_after, price_change_pct, volume_change_pct "
+    "SELECT item_id, name, icon, mid_before, mid_after, price_change_pct, volume_change_pct "
     "FROM v_update_top_movers WHERE update_id = %s ORDER BY move_rank",
     (int(picked["update_id"]),)))
 
@@ -87,16 +89,18 @@ else:
         fig.update_layout(height=420, title="Price change, %", xaxis_ticksuffix="%")
         st.plotly_chart(fig, width="stretch")
     with table_col:
-        st.dataframe(
-            movers[["sprite", "name", "mid_before", "mid_after",
+        item_table(
+            movers[["item_id", "sprite", "name", "mid_before", "mid_after",
                     "price_change_pct", "volume_change_pct"]],
+            # One key per update, so picking a different update starts
+            # with nothing clicked.
+            key=f"update_movers_{int(picked['update_id'])}",
             column_config={
                 "sprite": sprite_column(),
-                "name": "Item",
                 "mid_before": st.column_config.NumberColumn("Before", format="localized"),
                 "mid_after": st.column_config.NumberColumn("After", format="localized"),
                 "price_change_pct": st.column_config.NumberColumn("Price", format="%.1f%%"),
                 "volume_change_pct": st.column_config.NumberColumn("Volume", format="%.0f%%"),
             },
-            hide_index=True, width="stretch", height=420,
+            width="stretch", height=420,
         )

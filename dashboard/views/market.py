@@ -14,6 +14,7 @@ import pandas as pd
 import streamlit as st
 
 from data_access import query
+from item_links import item_table
 from osrs_style import add_sprites, round_gp, sprite_column, to_melbourne
 
 st.title("Grand Exchange market")
@@ -78,21 +79,22 @@ else:
     ranked = round_gp(movers.dropna(subset=[change_col]), ["mid"])
     table_config = {
         "sprite": sprite_column(),
-        "name": "Item",
         "mid": st.column_config.NumberColumn("Price (GP)", format="localized"),
         change_col: st.column_config.NumberColumn("Change", format="%.1f%%"),
     }
-    columns = ["sprite", "name", "mid", change_col]
+    # item_id is needed for the click-through to the Items page (it's
+    # hidden from the table itself, see item_links.py).
+    columns = ["item_id", "sprite", "name", "mid", change_col]
 
     left, right = st.columns(2)
     with left:
         st.subheader("Top risers")
-        st.dataframe(ranked.nlargest(10, change_col)[columns], column_config=table_config,
-                     hide_index=True, width="stretch")
+        item_table(ranked.nlargest(10, change_col)[columns], key="risers",
+                   column_config=table_config, width="stretch")
     with right:
         st.subheader("Top fallers")
-        st.dataframe(ranked.nsmallest(10, change_col)[columns], column_config=table_config,
-                     hide_index=True, width="stretch")
+        item_table(ranked.nsmallest(10, change_col)[columns], key="fallers",
+                   column_config=table_config, width="stretch")
 
 # ---------------------------------------------------------------------
 # Recent flags
@@ -102,7 +104,7 @@ st.caption("Unusual volume spikes and big daily price moves, detected by SQL eve
            "Moves within 2 days of a game update are linked to it.")
 
 flags = add_sprites(query(
-    "SELECT ts, name, icon, flag_type, score, update_title "
+    "SELECT ts, item_id, name, icon, flag_type, score, update_title "
     "FROM v_flags_detail ORDER BY ts DESC LIMIT 15"
 ))
 if flags.empty:
@@ -113,17 +115,17 @@ else:
     flags["type"] = flags["flag_type"].map({
         "volume_spike": "Volume spike", "price_jump": "Price jump", "price_drop": "Price drop",
     })
-    st.dataframe(
-        flags[["when", "sprite", "name", "type", "score", "update_title"]],
+    item_table(
+        flags[["item_id", "when", "sprite", "name", "type", "score", "update_title"]],
+        key="recent_flags",
         column_config={
             "when": "When",
             "sprite": sprite_column(),
-            "name": "Item",
             "type": "Type",
             "score": st.column_config.NumberColumn(
                 "Score", format="%.1f",
                 help="Volume spikes: standard deviations above normal. Price moves: % change."),
             "update_title": "Lines up with update",
         },
-        hide_index=True, width="stretch",
+        width="stretch",
     )
