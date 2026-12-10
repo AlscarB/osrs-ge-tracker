@@ -52,6 +52,7 @@ the queries themselves were slow. Three things cut the trips down:
 
 import queue
 import threading
+import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from decimal import Decimal
 
@@ -113,12 +114,44 @@ def _pool() -> queue.LifoQueue:
     return queue.LifoQueue(maxsize=POOL_SIZE)
 
 
+# Only ONE new connection is opened at a time, app-wide.
+#
+# WHY: when the app first starts, the pool is empty, so all of a page's
+# background queries tried to open their own connection at the same
+# moment. TiDB's free tier sometimes hangs up on a burst of encrypted
+# connections arriving together (the error was SSLEOFError: the server
+# closed the connection in the middle of setting up encryption). A lock
+# is like a single bathroom key: a thread must hold it to open a
+# connection, so they take turns. This only matters while the pool is
+# filling up. After that, queries borrow existing connections and never
+# touch the lock.
+_connect_lock = threading.Lock()
+CONNECT_TRIES = 3
+
+
+def _new_connection() -> pymysql.connections.Connection:
+    """
+    Open a connection, taking turns with other threads, and try again
+    (after a short pause) if the connection attempt itself fails.
+    A failed attempt is usually a passing network hiccup, and the
+    pause gives it time to clear.
+    """
+    with _connect_lock:
+        for attempt in range(1, CONNECT_TRIES + 1):
+            try:
+                return get_connection()
+            except pymysql.err.OperationalError:
+                if attempt == CONNECT_TRIES:
+                    raise
+                time.sleep(0.5 * attempt)   # 0.5s, then 1s
+
+
 def _borrow() -> pymysql.connections.Connection:
     """Take an open connection from the pool, or open a new one."""
     try:
         return _pool().get_nowait()
     except queue.Empty:
-        return get_connection()
+        return _new_connection()
 
 
 def _give_back(conn: pymysql.connections.Connection) -> None:
@@ -147,7 +180,7 @@ def _run(sql: str, params: tuple | None) -> list[dict]:
             conn.close()
         except Exception:
             pass   # it was already dead, nothing to close
-        conn = get_connection()
+        conn = _new_connection()
         try:
             with conn.cursor() as cur:
                 cur.execute(sql, params)

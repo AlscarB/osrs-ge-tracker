@@ -7,6 +7,11 @@ Updates page: what did each game update do to the market?
 The before/after numbers come from v_update_impact: the average daily
 mid price for the 2 days BEFORE the update vs the 2 days AFTER it,
 skipping the update day itself (it's half before, half after).
+
+The page reads update_top_movers, a table the hourly job refreshes
+with the answer from the view v_update_top_movers. Working that view
+out takes several seconds, so it's done once an hour instead of on
+every visit (see TABLE 12 in sql/schema.sql).
 """
 
 import plotly.graph_objects as go
@@ -28,7 +33,7 @@ st.caption("Average price for the 2 days before each update vs the 2 days after.
 # so that one is asked for later.
 q = prefetch(
     top="SELECT update_day, title, item_id, name, icon, mid_before, mid_after, price_change_pct "
-        "FROM v_update_top_movers ORDER BY ABS(price_change_pct) DESC LIMIT 15",
+        "FROM update_top_movers ORDER BY ABS(price_change_pct) DESC LIMIT 15",
     updates="SELECT update_id, title, DATE(published_at) AS day, url FROM game_updates "
             "WHERE category = 'Game Updates' "
             "  AND published_at >= (SELECT MIN(day) FROM price_daily) + INTERVAL 2 DAY "
@@ -77,7 +82,7 @@ if str(picked["url"]).startswith("http"):
 
 movers = add_sprites(query(
     "SELECT item_id, name, icon, mid_before, mid_after, price_change_pct, volume_change_pct "
-    "FROM v_update_top_movers WHERE update_id = %s ORDER BY move_rank",
+    "FROM update_top_movers WHERE update_id = %s ORDER BY move_rank",
     (int(picked["update_id"]),)))
 
 if movers.empty:
