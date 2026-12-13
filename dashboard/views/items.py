@@ -6,6 +6,9 @@ Items page: everything about one item.
   - current buy/sell price, margin after GE tax, 24h volume
   - a price chart with volume underneath, game updates marked as
     dotted lines, and flags marked on the price line
+  - best time to buy and sell: a weekday x hour heatmap of when the
+    price usually sits above or below its daily average (see
+    dashboard/timing.py for why it compares each hour with its own day)
   - that item's flag history
 
   - an optional 14-day price forecast with a likely range, and an
@@ -28,8 +31,9 @@ import streamlit as st
 from plotly.subplots import make_subplots
 
 import forecast as fc_model
+import timing
 from data_access import prefetch, query
-from osrs_style import (GREEN, MUTED, ORANGE, RED, YELLOW, format_gp,
+from osrs_style import (BG, GREEN, MUTED, ORANGE, RED, YELLOW, format_gp,
                         icon_url, round_gp, to_melbourne)
 
 st.title("Item explorer")
@@ -60,6 +64,10 @@ q = prefetch(
     latest=("SELECT * FROM v_item_latest WHERE item_id = %s", (item_id,)),
     history=("SELECT ts, flag_type, score, metric_value, baseline, update_title "
              "FROM v_flags_detail WHERE item_id = %s ORDER BY ts DESC LIMIT 50", (item_id,)),
+    # A year of hourly prices for "best time to buy and sell". About
+    # 8,760 small rows, cached like everything else.
+    pattern=("SELECT ts, mid FROM v_hourly WHERE item_id = %s "
+             "AND ts >= UTC_TIMESTAMP() - INTERVAL 365 DAY", (item_id,)),
 )
 with st.spinner("Loading item..."):
     info = q["info"].result().iloc[0]
@@ -277,6 +285,39 @@ else:
                                "recent starting points. Compared with simply assuming the "
                                "price stays the same.")
                 st.caption(fc_model.verdict(scores))
+
+# ---------------------------------------------------------------------
+# Best time to buy and sell
+# ---------------------------------------------------------------------
+st.subheader("Best time to buy and sell")
+with st.spinner("Looking for a daily pattern..."):
+    grid = timing.hourly_pattern(q["pattern"].result())
+
+if grid is None:
+    st.caption(f"Needs at least {timing.MIN_DAYS} days of hourly prices to find a pattern.")
+else:
+    text, matters = timing.summary(grid)
+    st.markdown(text)
+    st.caption("Each square is how far that hour's price usually sits above or below the rest "
+               "of the same day, averaged over the last year. Comparing within each day means "
+               "the item's long-term rise or fall doesn't skew it. Melbourne time. Green = "
+               "cheaper (better to buy), red = dearer (better to sell).")
+
+    # Colour scale centred on 0, and the same distance either side, so
+    # +1% and -1% are equally strong colours.
+    limit = max(abs(grid.min().min()), abs(grid.max().max()), 0.1)
+    heat = go.Figure(go.Heatmap(
+        z=grid.values,
+        x=[timing.hour_label(h) for h in grid.columns],
+        y=list(grid.index),
+        zmid=0, zmin=-limit, zmax=limit,
+        colorscale=[[0, GREEN], [0.5, BG], [1, RED]],
+        hovertemplate="%{y} %{x}: %{z:+.2f}% vs that day's average<extra></extra>",
+        colorbar=dict(title="vs day avg", ticksuffix="%"),
+    ))
+    heat.update_layout(height=300)
+    heat.update_yaxes(autorange="reversed")   # Monday at the top
+    st.plotly_chart(heat, width="stretch")
 
 # ---------------------------------------------------------------------
 # Flag history
