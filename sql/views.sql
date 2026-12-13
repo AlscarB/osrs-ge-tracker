@@ -417,3 +417,53 @@ SELECT
 FROM daily_player_gains
 WHERE metric_type = 'skill'
   AND metric = 'overall';
+
+
+-- ---------------------------------------------------------------------
+-- v_alch_profit : profit from buying an item and casting High Alchemy
+-- ---------------------------------------------------------------------
+-- High Level Alchemy turns an item into a fixed amount of GP (its
+-- high_alch value) and uses up one nature rune per cast. So for each
+-- tracked item:
+--
+--     profit per cast = alch value - what the item costs - a nature rune
+--
+-- WHICH PRICE COUNTS AS "WHAT IT COSTS"
+-- avg_high: the INSTANT-BUY price (v_item_latest calls it sell_price,
+-- because a flipper SELLS at that price). Alchers usually buy straight
+-- off the GE rather than waiting for a cheap offer to fill, so this is
+-- the realistic cost. It also makes the profit a cautious figure: if
+-- you do get a cheaper fill, you make more than shown. The nature
+-- rune is priced the same way. There's no GE tax to take off, because
+-- nothing is sold back on the GE.
+--
+-- The nature rune price comes from v_item_latest too (item 561), so
+-- this view only works while nature runes are a tracked item. They're
+-- one of the most traded items in the game, so they always rank in.
+-- CROSS JOIN attaches that single price to every item's row.
+--
+-- profit_per_limit = profit per cast x buy limit: the most you can make
+-- from one 4-hour buy limit's worth.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_alch_profit AS
+SELECT
+    l.item_id,
+    l.name,
+    l.icon,
+    l.members,
+    l.buy_limit,
+    l.high_alch,
+    l.sell_price                                           AS buy_price,
+    nat.nature_price,
+    l.high_alch - l.sell_price - nat.nature_price          AS profit_per_cast,
+    (l.high_alch - l.sell_price - nat.nature_price)
+        * l.buy_limit                                      AS profit_per_limit,
+    l.volume_24h
+FROM v_item_latest l
+CROSS JOIN (
+    SELECT sell_price AS nature_price
+    FROM v_item_latest
+    WHERE item_id = 561          -- Nature rune
+) nat
+WHERE l.high_alch IS NOT NULL
+  AND l.sell_price IS NOT NULL;

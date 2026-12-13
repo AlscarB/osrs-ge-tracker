@@ -30,6 +30,7 @@ EXPECTED_VIEWS = [
     "v_hourly", "v_daily", "v_item_latest", "v_movers", "v_volatility_30d",
     "v_update_impact", "v_update_top_movers", "v_flags_detail", "v_pipeline_health",
     "v_skill_focus_week", "v_skill_focus_week_by_band", "v_boss_focus_week", "v_panel_activity",
+    "v_alch_profit",
 ]
 
 
