@@ -47,6 +47,32 @@ ON DUPLICATE KEY UPDATE
 """
 
 
+# The longest text each column can hold (see the items table in
+# sql/schema.sql). Keep these in step with the schema.
+MAX_LENGTH = {"name": 100, "examine": 1000, "icon": 100}
+
+
+def fit(item: dict, field: str) -> str | None:
+    """
+    Return item[field], trimmed to fit its column if it's too long.
+
+    WHY: all 4,682 items are saved in one go, so ONE item with text
+    that's too long used to fail the whole refresh (this happened on
+    12 Dec 2026 with a long examine text). Now that item's text gets
+    cut short and a warning is printed instead, and every other item
+    still saves. A trimmed examine text is a much smaller problem than
+    no refresh at all. The warning in the run log says to widen the
+    column if it keeps happening.
+    """
+    value = item.get(field)
+    limit = MAX_LENGTH[field]
+    if value is not None and len(value) > limit:
+        print(f"  WARNING: item {item['id']} ({item.get('name')}): {field} is "
+              f"{len(value)} characters, the column holds {limit}. Trimmed to fit.")
+        return value[:limit]
+    return value
+
+
 def build_rows(mapping: list[dict]) -> list[tuple]:
     """
     Convert API entries into tuples in the same order as UPSERT_SQL's
@@ -57,14 +83,14 @@ def build_rows(mapping: list[dict]) -> list[tuple]:
     for item in mapping:
         rows.append((
             item["id"],                     # every item has an id
-            item["name"],                   # and a name
-            item.get("examine"),
+            fit(item, "name"),              # and a name
+            fit(item, "examine"),
             bool(item.get("members", False)),
             item.get("limit"),              # missing on some items
             item.get("value"),
             item.get("lowalch"),
             item.get("highalch"),
-            item.get("icon"),
+            fit(item, "icon"),
         ))
     return rows
 

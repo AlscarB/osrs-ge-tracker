@@ -62,7 +62,9 @@ CREATE TABLE IF NOT EXISTS items (
     -- Item IDs come from the game itself, so we do NOT auto-increment.
     item_id         INT UNSIGNED    NOT NULL,
     name            VARCHAR(100)    NOT NULL,
-    examine         VARCHAR(255)    NULL,
+    -- 1000, not 255: an item added in Dec 2026 had a longer examine
+    -- text and broke the daily refresh (see sql/migrations/003).
+    examine         VARCHAR(1000)   NULL,
     members         BOOLEAN         NOT NULL DEFAULT 0,
     -- Some items have no buy limit or alch value in the mapping,
     -- so these columns are allowed to be NULL (empty).

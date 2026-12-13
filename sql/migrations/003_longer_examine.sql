@@ -1,0 +1,24 @@
+-- =====================================================================
+-- Migration 003: allow longer examine text
+-- =====================================================================
+-- Run by:  python -m tracker.migrate   (it runs each migration only once)
+--
+-- WHAT HAPPENED
+-- The daily item refresh failed on 12 Dec 2026 with
+--     Data too long for column 'examine'
+-- because a new item's examine text was longer than the 255 characters
+-- the column allowed. One bad row stopped the whole refresh, since all
+-- 4,682 items are saved together.
+--
+-- THE FIX
+-- Widen the column to 1000 characters. Making a text column LONGER is
+-- one of the safest changes you can make: every value that fit before
+-- still fits, nothing is rewritten or lost, and examine isn't part of
+-- any key or index. Running it twice changes nothing.
+--
+-- (tracker/collect_mapping.py now also trims any text that's still too
+-- long and prints a warning, so one odd item can't block the refresh
+-- again.)
+-- =====================================================================
+
+ALTER TABLE items MODIFY COLUMN examine VARCHAR(1000) NULL;
