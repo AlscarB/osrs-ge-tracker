@@ -24,16 +24,41 @@ TLS needs a list of trusted "certificate authorities". The "certifi"
 package ships that list, so it works the same on every machine.
 """
 
+import time
+
 import certifi
 import pymysql
 import pymysql.cursors
 
 from tracker import config
 
+# ---------------------------------------------------------------------
+# Retrying when TiDB is briefly unavailable
+# ---------------------------------------------------------------------
+# On 12 Dec 2026 an hourly run failed with
+#     (1105, 'No available TiDB instances, please make sure TiDB is available')
+# That's TiDB Cloud itself being briefly unable to take a connection
+# (a hiccup on their side). The steps that ran a few minutes later in
+# the same run connected fine. So instead of giving up on the first
+# try, we wait and try again a few times.
+#
+# The waits get longer each time (5s, 15s, 30s): a short blip clears on
+# the first retry, and a longer one gets nearly a minute to recover.
+# Waiting longer between tries is called "backoff".
+RETRY_WAITS = [5, 15, 30]
+
+# Errors that retrying can never fix, because the problem is OUR
+# settings, not a passing outage. These fail straight away so a wrong
+# password doesn't waste nearly a minute before telling you.
+#   1044 / 1045 = access denied (wrong user or password)
+#   1049        = unknown database (wrong database name)
+NEVER_RETRY = {1044, 1045, 1049}
+
 
 def get_connection(use_database: bool = True) -> pymysql.connections.Connection:
     """
-    Open and return a new database connection.
+    Open and return a new database connection, retrying a few times if
+    TiDB is briefly unavailable (see the notes on RETRY_WAITS above).
 
     use_database:
         True  (normal) = connect straight into the osrs_tracker database.
@@ -47,6 +72,20 @@ def get_connection(use_database: bool = True) -> pymysql.connections.Connection:
         with get_connection() as conn:
             ...
     """
+    for attempt, wait in enumerate(RETRY_WAITS + [None], start=1):
+        try:
+            return _connect(use_database)
+        except pymysql.err.OperationalError as e:
+            code = e.args[0] if e.args else None
+            if wait is None or code in NEVER_RETRY:
+                raise   # out of tries, or retrying can't help
+            print(f"  Couldn't connect to the database (attempt {attempt}): {e}. "
+                  f"Trying again in {wait}s...")
+            time.sleep(wait)
+
+
+def _connect(use_database: bool) -> pymysql.connections.Connection:
+    """One connection attempt with our standard settings."""
     return pymysql.connect(
         host=config.DB_HOST,
         port=config.DB_PORT,
