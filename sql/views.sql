@@ -467,3 +467,85 @@ CROSS JOIN (
 ) nat
 WHERE l.high_alch IS NOT NULL
   AND l.sell_price IS NOT NULL;
+
+
+-- ---------------------------------------------------------------------
+-- v_ge_index : one number for the whole market, like a share index
+-- ---------------------------------------------------------------------
+-- Like the ASX 200 does for shares, this rolls all 312 tracked items
+-- into ONE line that shows whether the market as a whole went up or
+-- down. It's built in 4 steps (each "WITH" block below is one step,
+-- called a CTE, a Common Table Expression: a named mini-query that the
+-- next step can read from, so a long query reads top to bottom).
+--
+-- 1. daily_prices: each item's daily mid price and GP traded, plus the
+--    PREVIOUS day's values next to it, using LAG(). LAG() looks back
+--    one row within each item's own history (PARTITION BY item_id),
+--    in date order.
+--
+-- 2. item_returns: each item's price change from one day to the next
+--    (its "return": 0.02 = up 2%). Two safety rules:
+--      - only consecutive days count (a gap in the data isn't a
+--        one-day move)
+--      - each move is capped at +/-50% ("winsorising"), so one item
+--        with a glitched price for a day can't spike the whole index
+--
+-- 3. daily_change: the market's change each day = the WEIGHTED average
+--    of every item's change. Each item's weight is how much GP was
+--    traded in it the day before, so a busy market like nature runes
+--    moves the index far more than an item barely anyone trades. (The
+--    day BEFORE, not the same day, so a sudden trading frenzy can't
+--    inflate its own weight.)
+--
+-- 4. The index itself: each day's change builds on the last, starting
+--    from 100. That needs a RUNNING PRODUCT (100 x 1.01 x 0.99 x ...),
+--    and SQL only has a running SUM. The maths trick: multiplying
+--    numbers is the same as adding their logarithms, then undoing the
+--    log with EXP():
+--        a x b x c = EXP( LN(a) + LN(b) + LN(c) )
+--    So SUM(LN(1 + change)) OVER (ORDER BY day) is a running total of
+--    logs, and EXP() of it is the running product.
+--
+-- 100 = the market's level the day before our data starts, so 112
+-- means "12% higher than a year ago" and 95 means "5% lower".
+-- price_daily only holds FINISHED days, so today never shows half done.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_ge_index AS
+WITH daily_prices AS (
+    SELECT
+        item_id,
+        day,
+        mid,
+        mid * volume                                                 AS gp_traded,
+        LAG(day)          OVER (PARTITION BY item_id ORDER BY day)   AS prev_day,
+        LAG(mid)          OVER (PARTITION BY item_id ORDER BY day)   AS prev_mid,
+        LAG(mid * volume) OVER (PARTITION BY item_id ORDER BY day)   AS prev_gp_traded
+    FROM v_daily
+    WHERE mid > 0
+),
+item_returns AS (
+    SELECT
+        day,
+        item_id,
+        LEAST(GREATEST(mid / prev_mid - 1, -0.5), 0.5) AS item_change,
+        prev_gp_traded                                  AS weight
+    FROM daily_prices
+    WHERE prev_day = day - INTERVAL 1 DAY
+      AND prev_mid > 0
+      AND prev_gp_traded > 0
+),
+daily_change AS (
+    SELECT
+        day,
+        SUM(item_change * weight) / SUM(weight) AS market_change,
+        COUNT(*)                                AS items_counted
+    FROM item_returns
+    GROUP BY day
+)
+SELECT
+    day,
+    market_change * 100                                              AS change_pct,
+    items_counted,
+    100 * EXP(SUM(LN(1 + market_change)) OVER (ORDER BY day
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))      AS index_value
+FROM daily_change;

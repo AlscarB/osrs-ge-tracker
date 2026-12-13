@@ -3,6 +3,8 @@ Market page (home): the quick "what's happening right now" view.
 
   - headline stats: players online, items tracked, flags today,
     when data was last collected
+  - the GE index: the whole market as one line (v_ge_index), with game
+    updates marked and the daily player count on a second scale
   - top risers and fallers (24 hours or 7 days)
   - the most recent flags
 
@@ -10,17 +12,18 @@ Every number comes from the views in sql/views.sql, so this file is
 mostly "ask a view, show the answer".
 
 LOADING
-All six queries start at once at the top (prefetch, see
+All nine queries start at once at the top (prefetch, see
 data_access.py). Each section then waits only for its OWN data, so the
 headline numbers appear first while the tables are still loading.
 """
 
 import pandas as pd
+import plotly.graph_objects as go
 import streamlit as st
 
 from data_access import prefetch
 from item_links import item_table
-from osrs_style import add_sprites, round_gp, sprite_column, to_melbourne
+from osrs_style import MUTED, ORANGE, YELLOW, add_sprites, round_gp, sprite_column, to_melbourne
 
 st.title("Grand Exchange market")
 
@@ -44,6 +47,14 @@ q = prefetch(
            "FROM v_movers",
     flags="SELECT ts, item_id, name, icon, flag_type, score, update_title "
           "FROM v_flags_detail ORDER BY ts DESC LIMIT 15",
+    # The GE index chart: the index, game updates to mark on it, and the
+    # average players online each day (UTC days, to match the index).
+    ge_index="SELECT day, index_value, change_pct, items_counted FROM v_ge_index ORDER BY day",
+    index_updates="SELECT DATE(published_at) AS day, title FROM game_updates "
+                  "WHERE category = 'Game Updates' ORDER BY published_at",
+    players_daily="SELECT DATE(ts) AS day, AVG(total_players) AS avg_players "
+                  "FROM player_counts WHERE source = 'world_list' "
+                  "GROUP BY DATE(ts) ORDER BY day",
 )
 
 # ---------------------------------------------------------------------
@@ -77,6 +88,88 @@ else:
     # shortcut that does this works on Linux but crashes on Windows.)
     clock = t.strftime("%I:%M%p").lstrip("0").lower()
     c4.metric("Last collected", f"{t:%a} {clock}")
+
+# ---------------------------------------------------------------------
+# GE index
+# ---------------------------------------------------------------------
+st.subheader("GE index")
+with st.spinner("Loading the GE index..."):
+    ge_index = q["ge_index"].result()
+    index_updates = q["index_updates"].result()
+    players_daily = q["players_daily"].result()
+
+if ge_index.empty:
+    st.info("Not enough daily price history yet for the index.")
+else:
+    ge_index["day"] = pd.to_datetime(ge_index["day"])
+    latest = ge_index.iloc[-1]
+
+    def change_since(days: int) -> str:
+        """Percentage change in the index over the last `days` days."""
+        past = ge_index[ge_index["day"] <= latest["day"] - pd.Timedelta(days=days)]
+        if past.empty:
+            return "-"
+        return f"{(latest['index_value'] / past.iloc[-1]['index_value'] - 1) * 100:+.1f}%"
+
+    st.caption(
+        f"The whole market as one number, like a share market index. 100 = where the "
+        f"market started a year ago. Each day, every tracked item's price change counts in "
+        f"proportion to how much GP was traded in it, so busy markets matter most. "
+        f"Latest: **{latest['index_value']:.1f}** on {latest['day']:%d %b} "
+        f"(1 day {change_since(1)}, 30 days {change_since(30)}, "
+        f"since the start {latest['index_value'] - 100:+.1f}%)."
+    )
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter(
+        x=ge_index["day"], y=ge_index["index_value"], name="GE index",
+        mode="lines", line=dict(color=YELLOW, width=2),
+        customdata=ge_index[["change_pct", "items_counted"]],
+        hovertemplate="%{x|%d %b %Y}: %{y:.1f} (%{customdata[0]:+.2f}% that day, "
+                      "%{customdata[1]} items)<extra></extra>",
+    ))
+
+    # Game updates as dots ON the index line, so you can see what the
+    # market did around each one. merge_asof finds the index value on
+    # (or just before) each update's day.
+    if not index_updates.empty:
+        ups = index_updates.assign(day=pd.to_datetime(index_updates["day"])).sort_values("day")
+        ups = ups[ups["day"].between(ge_index["day"].min(), ge_index["day"].max())]
+        if not ups.empty:
+            ups = pd.merge_asof(ups, ge_index[["day", "index_value"]], on="day")
+            fig.add_trace(go.Scatter(
+                x=ups["day"], y=ups["index_value"], name="Game update", mode="markers",
+                marker=dict(color=ORANGE, size=8, symbol="diamond"),
+                text=ups["title"], hovertemplate="%{x|%d %b}: %{text}<extra></extra>",
+            ))
+
+    # Players online on a SECOND scale (right-hand axis), because it's in
+    # the hundred-thousands while the index sits around 100. Player counts
+    # only started in Dec 2026, so this line is short for now.
+    if not players_daily.empty:
+        fig.add_trace(go.Scatter(
+            x=pd.to_datetime(players_daily["day"]), y=players_daily["avg_players"],
+            name="Avg players online", yaxis="y2", mode="lines",
+            line=dict(color=MUTED, width=1.5, dash="dot"),
+            hovertemplate="%{x|%d %b}: %{y:,.0f} players on average<extra></extra>",
+        ))
+
+    fig.update_layout(
+        height=380, hovermode="closest",
+        yaxis=dict(title="Index (100 = a year ago)"),
+        yaxis2=dict(title="Players online", overlaying="y", side="right",
+                    showgrid=False, tickformat=",.0f"),
+        # Legend top-right, so it doesn't sit under the zoom buttons.
+        legend=dict(orientation="h", y=1.08, x=1, xanchor="right"),
+        # Quick zoom buttons above the chart.
+        xaxis=dict(rangeselector=dict(buttons=[
+            dict(count=1, label="1M", step="month", stepmode="backward"),
+            dict(count=3, label="3M", step="month", stepmode="backward"),
+            dict(count=6, label="6M", step="month", stepmode="backward"),
+            dict(step="all", label="1Y"),
+        ])),
+    )
+    st.plotly_chart(fig, width="stretch")
 
 # ---------------------------------------------------------------------
 # Risers and fallers
