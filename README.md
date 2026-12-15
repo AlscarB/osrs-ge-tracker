@@ -186,6 +186,12 @@ Real bugs from building this, and what each one taught me.
 
 The lesson: measure first. The two fixes are completely different, and only one of them was about SQL.
 
+**10. An index that measured its own maths.** The first version of the GE index showed the market falling 37% in a year, which didn't look right. To test it, I simulated a market where no price ever really changes, only random day-to-day wobble, with people trading more when an item spikes. My index said that flat market **fell 69%**. Two mistakes were adding up:
+- Each item was weighted by **yesterday's** GP traded. After a spike, the item got extra weight on exactly the day its price fell back, so falls counted heavy and rises counted light. The fix: weight by the item's average over the 30 days *before* yesterday.
+- It chained plain % changes. 100 to 103 and back to 100 is +3% then -2.9%, and that mismatch builds up over a year. The fix: **log changes**, where up and back down cancel out exactly.
+
+I also left each item's first 14 days out of the index, because brand-new items crash or surge while they find their price. After the fixes, the same simulated flat market reads 100.0, and the SQL matches a separate pandas version exactly. The lesson: test a metric on data where you already *know* the right answer before trusting it on real data.
+
 ### Known limitations
 
 - Prices are **hourly averages** from the wiki's API, not live order book offers.

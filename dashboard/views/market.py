@@ -52,9 +52,13 @@ q = prefetch(
     ge_index="SELECT day, index_value, change_pct, items_counted FROM v_ge_index ORDER BY day",
     index_updates="SELECT DATE(published_at) AS day, title FROM game_updates "
                   "WHERE category = 'Game Updates' ORDER BY published_at",
+    # Only days with at least 20 hourly readings. Player numbers swing
+    # from about 60k to 120k through the day, so a day with only 2 or 3
+    # readings (before the hourly timer was fixed) averages whichever
+    # hours it happened to catch, and made the line jump around.
     players_daily="SELECT DATE(ts) AS day, AVG(total_players) AS avg_players "
                   "FROM player_counts WHERE source = 'world_list' "
-                  "GROUP BY DATE(ts) ORDER BY day",
+                  "GROUP BY DATE(ts) HAVING COUNT(*) >= 20 ORDER BY day",
 )
 
 # ---------------------------------------------------------------------
@@ -114,7 +118,9 @@ else:
     st.caption(
         f"The whole market as one number, like a share market index. 100 = where the "
         f"market started a year ago. Each day, every tracked item's price change counts in "
-        f"proportion to how much GP was traded in it, so busy markets matter most. "
+        f"proportion to how much GP is normally traded in it (its 30-day average), so busy "
+        f"markets matter most. Items in their first 14 days are left out while they find "
+        f"their price. "
         f"Latest: **{latest['index_value']:.1f}** on {latest['day']:%d %b} "
         f"(1 day {change_since(1)}, 30 days {change_since(30)}, "
         f"since the start {latest['index_value'] - 100:+.1f}%)."

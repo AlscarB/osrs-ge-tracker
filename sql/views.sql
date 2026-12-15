@@ -474,40 +474,57 @@ WHERE l.high_alch IS NOT NULL
 -- ---------------------------------------------------------------------
 -- Like the ASX 200 does for shares, this rolls all 312 tracked items
 -- into ONE line that shows whether the market as a whole went up or
--- down. It's built in 4 steps (each "WITH" block below is one step,
--- called a CTE, a Common Table Expression: a named mini-query that the
--- next step can read from, so a long query reads top to bottom).
+-- down. 100 = the market at the start of our data, so 112 means "12%
+-- higher" and 95 means "5% lower".
 --
--- 1. daily_prices: each item's daily mid price and GP traded, plus the
---    PREVIOUS day's values next to it, using LAG(). LAG() looks back
---    one row within each item's own history (PARTITION BY item_id),
---    in date order.
+-- VERSION 2 (Dec 2026). The first version drifted DOWN about 69% a
+-- year on a made-up market whose prices never actually changed, so it
+-- was measuring its own maths, not the market. Two causes, two fixes:
 --
--- 2. item_returns: each item's price change from one day to the next
---    (its "return": 0.02 = up 2%). Two safety rules:
---      - only consecutive days count (a gap in the data isn't a
---        one-day move)
---      - each move is capped at +/-50% ("winsorising"), so one item
---        with a glitched price for a day can't spike the whole index
+--   a. It weighted each item by YESTERDAY's GP traded. People trade
+--      more when an item spikes, so a spike got extra weight the next
+--      day, exactly when the price was falling back. Falls counted
+--      heavy, rises counted light, and the index leaked downwards.
+--      FIX: weight = the item's average daily GP traded over the 30
+--      days BEFORE yesterday, so a spike can't boost its own weight.
 --
--- 3. daily_change: the market's change each day = the WEIGHTED average
---    of every item's change. Each item's weight is how much GP was
---    traded in it the day before, so a busy market like nature runes
---    moves the index far more than an item barely anyone trades. (The
---    day BEFORE, not the same day, so a sudden trading frenzy can't
---    inflate its own weight.)
+--   b. It chained plain % changes. Wobbling 100 -> 103 -> 100 is +3%
+--      then -2.9%, not +3% then -3%, and those mismatches add up
+--      over a year of noisy prices.
+--      FIX: use LOG changes, LN(today / yesterday). In log terms, up
+--      and back down cancel out exactly. This is the standard way to
+--      build a chained index.
 --
--- 4. The index itself: each day's change builds on the last, starting
---    from 100. That needs a RUNNING PRODUCT (100 x 1.01 x 0.99 x ...),
---    and SQL only has a running SUM. The maths trick: multiplying
---    numbers is the same as adding their logarithms, then undoing the
---    log with EXP():
---        a x b x c = EXP( LN(a) + LN(b) + LN(c) )
---    So SUM(LN(1 + change)) OVER (ORDER BY day) is a running total of
---    logs, and EXP() of it is the running product.
+-- Tested on made-up markets: flat -> 99.4 to 99.8, up 20% -> 119.2 to
+-- 119.6, down 30% -> 69.7 to 69.9. (The old version said 30.9 for flat.)
 --
--- 100 = the market's level the day before our data starts, so 112
--- means "12% higher than a year ago" and 95 means "5% lower".
+-- Built in 4 steps. Each "WITH" block is one step (a CTE, Common Table
+-- Expression: a named mini-query the next step reads from):
+--
+-- 1. daily_prices: each item's daily mid price, with yesterday's price
+--    next to it (LAG), the day the item first appeared in our data
+--    (MIN ... OVER), and its weight: average daily GP traded over the
+--    rows 31 to 2 before this one (ROWS BETWEEN 31 PRECEDING AND
+--    2 PRECEDING), which leaves out yesterday. Rows, not calendar days:
+--    tracked items trade every day, so the two are nearly the same.
+--
+-- 2. item_changes: each item's log change from yesterday, with rules:
+--      - only consecutive days (a gap isn't a one-day move)
+--      - not in the item's first 14 days. Brand-new items crash or
+--        surge while they find their real price ("price discovery"),
+--        e.g. The Fractured Archive's new items fell 57-89% after
+--        launch. That's the item settling, not the market moving.
+--      - each move capped at -50% / +50% ("winsorising"), so one
+--        glitched price can't spike the whole index
+--
+-- 3. daily_change: the market's log change each day = the weighted
+--    average of every item's log change.
+--
+-- 4. The index: 100 x EXP(running total of daily log changes). Adding
+--    logs then EXP() is the same as multiplying the daily changes
+--    together, and SQL has a running SUM but no running product.
+--    change_pct turns each day's log change back into a normal %.
+--
 -- price_daily only holds FINISHED days, so today never shows half done.
 -- ---------------------------------------------------------------------
 CREATE OR REPLACE VIEW v_ge_index AS
@@ -516,36 +533,37 @@ WITH daily_prices AS (
         item_id,
         day,
         mid,
-        mid * volume                                                 AS gp_traded,
-        LAG(day)          OVER (PARTITION BY item_id ORDER BY day)   AS prev_day,
-        LAG(mid)          OVER (PARTITION BY item_id ORDER BY day)   AS prev_mid,
-        LAG(mid * volume) OVER (PARTITION BY item_id ORDER BY day)   AS prev_gp_traded
+        MIN(day) OVER (PARTITION BY item_id)                        AS first_day,
+        LAG(day) OVER (PARTITION BY item_id ORDER BY day)           AS prev_day,
+        LAG(mid) OVER (PARTITION BY item_id ORDER BY day)           AS prev_mid,
+        AVG(mid * volume) OVER (PARTITION BY item_id ORDER BY day
+                                ROWS BETWEEN 31 PRECEDING AND 2 PRECEDING) AS weight
     FROM v_daily
     WHERE mid > 0
 ),
-item_returns AS (
+item_changes AS (
     SELECT
         day,
-        item_id,
-        LEAST(GREATEST(mid / prev_mid - 1, -0.5), 0.5) AS item_change,
-        prev_gp_traded                                  AS weight
+        LEAST(GREATEST(LN(mid / prev_mid), LN(0.5)), LN(1.5)) AS log_change,
+        weight
     FROM daily_prices
     WHERE prev_day = day - INTERVAL 1 DAY
+      AND day >= first_day + INTERVAL 14 DAY
       AND prev_mid > 0
-      AND prev_gp_traded > 0
+      AND weight > 0
 ),
 daily_change AS (
     SELECT
         day,
-        SUM(item_change * weight) / SUM(weight) AS market_change,
-        COUNT(*)                                AS items_counted
-    FROM item_returns
+        SUM(log_change * weight) / SUM(weight) AS market_log_change,
+        COUNT(*)                               AS items_counted
+    FROM item_changes
     GROUP BY day
 )
 SELECT
     day,
-    market_change * 100                                              AS change_pct,
+    (EXP(market_log_change) - 1) * 100                              AS change_pct,
     items_counted,
-    100 * EXP(SUM(LN(1 + market_change)) OVER (ORDER BY day
-              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))      AS index_value
+    100 * EXP(SUM(market_log_change) OVER (ORDER BY day
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))    AS index_value
 FROM daily_change;
