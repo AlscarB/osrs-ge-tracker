@@ -46,6 +46,9 @@ HOW_THE_DASHBOARD_READS = {
     "v_daily": "SELECT * FROM v_daily WHERE item_id = 4151 "
                "AND day >= UTC_DATE() - INTERVAL 365 DAY",
     "v_update_impact": "SELECT * FROM v_update_impact WHERE item_id = 4151",
+    # The dashboard never reads this slow view: it reads the table the
+    # weekly job saves its answer into. So time that instead.
+    "v_ge_index_history": "SELECT * FROM ge_index_history",
 }
 
 

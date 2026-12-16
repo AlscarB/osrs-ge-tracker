@@ -15,6 +15,7 @@ It runs entirely on free tiers, with no computer of mine switched on: GitHub Act
 - **Collects every hour:** average buy and sell prices and trade volumes for the 300 most-traded items, plus the total number of players online.
 - **Collects every day:** the full item list (about 4,700 items) and new posts from the official news feed.
 - **Started with a year of history:** a one-off backfill loaded about 105,000 daily price rows and every news post since the start of 2025, so the analysis worked from day one instead of after months of waiting.
+- **Goes back to 2015:** a second backfill loads every tracked item's official GE guide price since 2015 (about 1.2 million rows) from the Weird Gloop API, topped up weekly. A long-run GE index built from it shows how the whole market has moved over 10+ years, with game updates marked back to 2015.
 - **Analyses in SQL:** price movers, volatility, flipping margins after the 2% GE tax, and before-and-after comparisons for every game update.
 - **Detects anomalies:** volume spikes (z-scores against each item's previous 7 days) and unusual daily price moves (scaled to each item's own normal volatility), automatically linked to any game update in the 2 days before them.
 - **Follows player training:** every day it reads the stats of a 1,750-player panel from Wise Old Man, works out what each player gained, and stores group totals per skill and boss. The dashboard splits skill focus into combat and non-combat, compares very experienced players with more casual ones, and compares mains with each type of ironman.
@@ -200,6 +201,7 @@ I also left each item's first 14 days out of the index, because brand-new items 
 - Volume spike detection only has 7 days of hourly history from the backfill, so it builds a fuller picture as more hourly data comes in.
 - The player panel is made of players **tracked on Wise Old Man**, who are probably more engaged than the average player. It shows what active players are doing, not everyone.
 - WOM only takes a new snapshot when something updates a player, so a gain can cover several days and is dated to the later snapshot. That's why training is shown as weekly totals, not daily ones.
+- The **long-run index (since 2015)** uses Jagex's daily guide price, which is smoothed and lags the real market, and Jagex's volumes only start in late 2018. Before then each item's weight is an estimate (its first month of real volume). It also only follows **today's** tracked items (survivorship bias): items that were big years ago but have since faded aren't in it. Treat the early years as a rough shape.
 - Weekly "players" counts are really **player-days**: someone training Slayer on 3 days counts 3 times. It's still a fair measure of popularity.
 
 ---
@@ -249,6 +251,9 @@ For player training (optional):
 ```
 python -m tracker.migrate            # apply any database changes in sql/migrations/
 python -m tracker.refresh_update_movers   # fill the saved Updates-page table (hourly after this)
+python -m tracker.backfill_history   # GE guide prices back to 2015 (weekly top-up after this)
+python -m tracker.refresh_index_history   # build the long-run GE index from them
+python -m tracker.backfill_updates --from-year 2015   # game updates back to 2015
 python -m tracker.build_panel        # pick the 1,750-player panel from Wise Old Man
 python -m tracker.collect_panel      # first snapshot (about 2 hours without a WOM key)
 python -m tracker.summarise_panel    # after a second snapshot, work out the gains
@@ -292,6 +297,7 @@ docs/screenshots/    images for this README
 ## Credits
 
 - Prices and item data: the [OSRS Wiki Real-time Prices API](https://oldschool.runescape.wiki/w/RuneScape:Real-time_Prices). Wiki content is licensed [CC BY-NC-SA 3.0](https://creativecommons.org/licenses/by-nc-sa/3.0/). Item images are loaded from the OSRS Wiki.
+- Long-run GE guide price history: the [Weird Gloop](https://api.weirdgloop.org) exchange API, as documented on the [RuneScape Wiki](https://runescape.wiki/w/RuneScape:Grand_Exchange_Market_Watch/Usage_and_APIs).
 - Player counts and news: the official [Old School RuneScape website](https://oldschool.runescape.com).
 - Player training stats: [Wise Old Man](https://wiseoldman.net), through its public API.
 - Old School RuneScape is a trademark of Jagex Ltd. This project is not affiliated with or endorsed by Jagex.

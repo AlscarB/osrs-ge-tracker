@@ -567,3 +567,91 @@ SELECT
     100 * EXP(SUM(market_log_change) OVER (ORDER BY day
               ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))    AS index_value
 FROM daily_change;
+
+
+-- ---------------------------------------------------------------------
+-- v_ge_index_history : the GE index back to 2015, from guide prices
+-- ---------------------------------------------------------------------
+-- The same method as v_ge_index (version 2: log changes, weights from
+-- the 30 days before yesterday, new items skipped, moves capped at
+-- +/-50%), but run on price_history: Jagex's daily GUIDE prices back
+-- to 2015 instead of our real-time prices. Read v_ge_index's comments
+-- first, this only explains what's DIFFERENT.
+--
+-- 1. GAPS UP TO 3 DAYS COUNT AS "CONSECUTIVE". Jagex's GE update
+--    doesn't always land once every 24 hours, so a guide price can
+--    skip a day. A change across a short gap is still one update's
+--    worth of movement.
+--
+-- 2. WEIGHTS BEFORE VOLUMES EXIST. Jagex's volume data only starts
+--    around Sept 2018, so there's no GP traded to weight by before
+--    then. For those years each item gets a STAND-IN weight: its
+--    average daily GP traded over its first 30 days of real volume
+--    (first_volume below). It's an estimate, and the dashboard says so.
+--    COALESCE() picks the real 30-day weight when there is one, and
+--    the stand-in when there isn't. Items that never have volume (like
+--    bonds) aren't in the index at all.
+--
+-- SURVIVORSHIP BIAS: this only follows TODAY's tracked items. Items
+-- that were big in 2016 but have since faded aren't in it.
+--
+-- About 1.2 million rows go through this, so it's slow. The weekly job
+-- saves its answer into ge_index_history (tracker/refresh_index_history.py)
+-- and the dashboard reads that table, never this view directly.
+-- ---------------------------------------------------------------------
+CREATE OR REPLACE VIEW v_ge_index_history AS
+WITH first_volume AS (
+    -- Each item's average GP traded over its first 30 days WITH volume.
+    SELECT item_id, AVG(gp_traded) AS standin_weight
+    FROM (
+        SELECT item_id,
+               price * volume AS gp_traded,
+               ROW_NUMBER() OVER (PARTITION BY item_id ORDER BY day) AS nth_day
+        FROM price_history
+        WHERE volume IS NOT NULL AND volume > 0
+    ) with_volume
+    WHERE nth_day <= 30
+    GROUP BY item_id
+),
+daily_prices AS (
+    SELECT
+        item_id,
+        day,
+        price,
+        MIN(day) OVER (PARTITION BY item_id)                        AS first_day,
+        LAG(day)   OVER (PARTITION BY item_id ORDER BY day)         AS prev_day,
+        LAG(price) OVER (PARTITION BY item_id ORDER BY day)         AS prev_price,
+        -- AVG ignores NULLs, so days with no volume just don't count.
+        -- If the whole 30-day window has no volume, this is NULL.
+        AVG(price * volume) OVER (PARTITION BY item_id ORDER BY day
+                                  ROWS BETWEEN 31 PRECEDING AND 2 PRECEDING) AS real_weight
+    FROM price_history
+    WHERE price > 0
+),
+item_changes AS (
+    SELECT
+        d.day,
+        LEAST(GREATEST(LN(d.price / d.prev_price), LN(0.5)), LN(1.5)) AS log_change,
+        COALESCE(d.real_weight, f.standin_weight)                      AS weight
+    FROM daily_prices d
+    LEFT JOIN first_volume f ON f.item_id = d.item_id
+    WHERE d.prev_day >= d.day - INTERVAL 3 DAY
+      AND d.day >= d.first_day + INTERVAL 14 DAY
+      AND d.prev_price > 0
+),
+daily_change AS (
+    SELECT
+        day,
+        SUM(log_change * weight) / SUM(weight) AS market_log_change,
+        COUNT(*)                               AS items_counted
+    FROM item_changes
+    WHERE weight > 0
+    GROUP BY day
+)
+SELECT
+    day,
+    (EXP(market_log_change) - 1) * 100                              AS change_pct,
+    items_counted,
+    100 * EXP(SUM(market_log_change) OVER (ORDER BY day
+              ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW))    AS index_value
+FROM daily_change;

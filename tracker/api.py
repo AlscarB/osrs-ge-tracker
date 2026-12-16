@@ -175,6 +175,40 @@ def get_timeseries(item_id: int, lookback: str) -> list[dict]:
     return payload.get("data", [])
 
 
+# ---------------------------------------------------------------------
+# Weird Gloop exchange history (GE guide prices back to 2015)
+# ---------------------------------------------------------------------
+WEIRD_GLOOP_HISTORY = "https://api.weirdgloop.org/exchange/history/osrs"
+
+
+def get_guide_history(item_id: int, span: str = "all") -> list[list]:
+    """
+    Get an item's official GE GUIDE PRICE history from Weird Gloop, the
+    OSRS Wiki's data partner (documented on the RuneScape Wiki's
+    "Grand Exchange Market Watch/Usage and APIs" page).
+
+    span:
+        "all"      every recorded price, back to 2015
+        "last90d"  just the last 90 days (for the weekly top-up)
+
+    Returns a list of points, each one:
+        [timestamp in MILLISECONDS, price]            or
+        [timestamp in MILLISECONDS, price, volume]
+    volume is missing or None before about Sept 2018.
+
+    The reply is keyed by the item ID as text, e.g. {"4151": [...]}.
+    Only one item per request is allowed for history, so callers pause
+    between requests. Our User-Agent (set on the shared session above)
+    is sent with every request, as Weird Gloop asks.
+    """
+    response = _get(f"{WEIRD_GLOOP_HISTORY}/{span}", {"id": item_id})
+    try:
+        payload = response.json()
+    except ValueError as error:
+        raise RuntimeError(f"Weird Gloop history for {item_id} was not valid JSON: {error}")
+    return payload.get(str(item_id), [])
+
+
 def wiki_icon_url(icon_filename: str | None) -> str | None:
     """
     Turn an icon filename from /mapping into a full image link.

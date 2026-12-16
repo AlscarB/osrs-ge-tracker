@@ -4,8 +4,13 @@ backfill_updates.py
 Loads the past year or so of game updates from the OSRS Wiki, so they
 line up with the year of price history from backfill.py.
 
-HOW TO RUN:   python -m tracker.backfill_updates
+HOW TO RUN:   python -m tracker.backfill_updates                  2025 and 2026
+              python -m tracker.backfill_updates --from-year 2015 every year since 2015
 HOW OFTEN:    once. Safe to re-run: duplicates are skipped.
+
+--from-year was added with the price history back to 2015
+(backfill_history.py), so the long-run GE index chart can mark game
+updates all the way back.
 
 WHERE THE DATA COMES FROM
 -------------------------
@@ -23,9 +28,10 @@ Bold entries are saved with category "Game Updates" (the same category
 name the official news feed uses), and the rest as "News".
 """
 
+import argparse
 import re
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 from bs4 import BeautifulSoup
 
@@ -100,10 +106,18 @@ def parse_year_page(html: str, year: int) -> list[dict]:
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="Load past game updates from the OSRS Wiki.")
+    parser.add_argument("--from-year", type=int,
+                        help="load every year from this one to now (e.g. 2015)")
+    args = parser.parse_args()
+    this_year = datetime.now(timezone.utc).year
+    years = list(range(args.from_year, this_year + 1)) if args.from_year else YEARS
+
     with JobRun("backfill_updates") as run:
         added = 0
+        empty_years = []
         with get_connection() as conn:
-            for i, year in enumerate(YEARS):
+            for i, year in enumerate(years):
                 if i > 0:
                     time.sleep(1)  # polite pause between requests
                 payload = api.get_wiki_json({
@@ -121,7 +135,13 @@ def main() -> None:
                 updates = sum(1 for p in posts if p["category"] == "Game Updates")
                 print(f"  {year}: found {len(posts)} posts ({updates} game updates)")
                 if not posts:
-                    raise RuntimeError(f"Found no posts on the {year} page. Layout may have changed.")
+                    # Older year pages may be laid out differently. Note
+                    # it and carry on with the other years, rather than
+                    # throwing away everything found so far.
+                    print(f"  WARNING: found no posts on the {year} page. "
+                          f"Its layout may be different, so it was skipped.")
+                    empty_years.append(year)
+                    continue
 
                 with conn.cursor() as cur:
                     for post in posts:
@@ -132,6 +152,10 @@ def main() -> None:
 
         print(f"  {added} new posts saved.")
         run.rows_written = added
+        # Every single year coming back empty means something is wrong
+        # (the wiki API or our parsing), not just one odd old page.
+        if len(empty_years) == len(years):
+            raise RuntimeError("Found no posts on any year page. Layout may have changed.")
 
 
 if __name__ == "__main__":

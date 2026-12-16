@@ -438,3 +438,44 @@ CREATE TABLE IF NOT EXISTS update_top_movers (
     -- The Updates page lists one update's movers in rank order.
     INDEX idx_movers_rank (update_id, move_rank)
 );
+
+
+-- ---------------------------------------------------------------------
+-- TABLE 13: price_history
+-- Each tracked item's official GE GUIDE PRICE and trading volume for
+-- every day back to 2015, from the Weird Gloop API (the OSRS Wiki's data
+-- partner). Filled once by tracker/backfill_history.py, then topped up
+-- weekly.
+--
+-- WHY A SEPARATE TABLE FROM price_daily
+-- The guide price is Jagex's official once-a-day price. It's smoothed
+-- and lags the real market, so it's a DIFFERENT measure from the
+-- real-time prices in price_daily. Mixing the two in one table would
+-- put a fake jump in every chart where one source hands over to the
+-- other. volume is NULL before about Sept 2018, when Jagex's volume
+-- data starts.
+--
+-- TABLE 14: ge_index_history
+-- A SAVED copy of v_ge_index_history: the GE index worked out from
+-- price_history back to 2015. That's about 1.2 million rows of window
+-- functions, far too slow to work out on every page visit, so the
+-- weekly job saves the answer here (same idea as update_top_movers).
+-- ---------------------------------------------------------------------
+CREATE TABLE IF NOT EXISTS price_history (
+    item_id     INT UNSIGNED     NOT NULL,
+    day         DATE             NOT NULL,
+    price       BIGINT UNSIGNED  NOT NULL,
+    volume      BIGINT UNSIGNED  NULL,
+
+    PRIMARY KEY (item_id, day)
+);
+
+CREATE TABLE IF NOT EXISTS ge_index_history (
+    day             DATE          NOT NULL,
+    index_value     DOUBLE        NOT NULL,
+    change_pct      DOUBLE        NOT NULL,
+    items_counted   INT UNSIGNED  NOT NULL,
+    refreshed_at    DATETIME      NOT NULL,
+
+    PRIMARY KEY (day)
+);

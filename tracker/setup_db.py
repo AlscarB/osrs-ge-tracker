@@ -23,14 +23,14 @@ EXPECTED_TABLES = [
     "items", "price_hourly", "price_daily", "player_counts",
     "game_updates", "flags", "collector_runs",
     "tracked_players", "player_snapshots", "daily_player_gains",
-    "schema_migrations", "update_top_movers",
+    "schema_migrations", "update_top_movers", "price_history", "ge_index_history",
 ]
 
 EXPECTED_VIEWS = [
     "v_hourly", "v_daily", "v_item_latest", "v_movers", "v_volatility_30d",
     "v_update_impact", "v_update_top_movers", "v_flags_detail", "v_pipeline_health",
     "v_skill_focus_week", "v_skill_focus_week_by_band", "v_boss_focus_week", "v_panel_activity",
-    "v_alch_profit", "v_ge_index",
+    "v_alch_profit", "v_ge_index", "v_ge_index_history",
 ]
 
 
