@@ -191,10 +191,10 @@ def get_guide_history(item_id: int, span: str = "all") -> list[list]:
         "all"      every recorded price, back to 2015
         "last90d"  just the last 90 days (for the weekly top-up)
 
-    Returns a list of points, each one:
-        [timestamp in MILLISECONDS, price]            or
-        [timestamp in MILLISECONDS, price, volume]
-    volume is missing or None before about Sept 2018.
+    Returns a list of points. The live API sends each one as a record:
+        {"id": "4151", "timestamp": <MILLISECONDS>, "price": ..., "volume": ...}
+    (the docs describe plain lists instead, so backfill_history.py's
+    read_point() accepts both). volume is None before about Sept 2018.
 
     The reply is keyed by the item ID as text, e.g. {"4151": [...]}.
     Only one item per request is allowed for history, so callers pause

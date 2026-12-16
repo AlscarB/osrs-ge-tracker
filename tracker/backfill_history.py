@@ -58,7 +58,42 @@ ON DUPLICATE KEY UPDATE
 """
 
 
-def to_rows(item_id: int, points: list[list]) -> list[tuple]:
+def read_point(point) -> tuple | None:
+    """
+    Pull (timestamp, price, volume) out of one Weird Gloop point.
+
+    The API documentation describes each point as a plain list,
+        [timestamp, price, volume]
+    but the live API actually sends a labelled record (a dict),
+        {"id": "4151", "timestamp": 1428192000000, "price": 2392144, "volume": null}
+    (found on the first real run: reading point[1] from a dict failed
+    with KeyError: 1). We accept BOTH shapes, so a future change either
+    way doesn't break the job. Returns None if the point has no price.
+    """
+    if isinstance(point, dict):
+        timestamp, price, volume = point.get("timestamp"), point.get("price"), point.get("volume")
+    elif isinstance(point, (list, tuple)) and len(point) >= 2:
+        timestamp, price = point[0], point[1]
+        volume = point[2] if len(point) > 2 else None
+    else:
+        return None
+    if timestamp is None or price is None or price <= 0:
+        return None
+    return timestamp, price, volume
+
+
+def to_date(timestamp):
+    """
+    Timestamp -> its UTC date. Weird Gloop history uses milliseconds
+    since 1970 (a number), but its /latest endpoint uses date text like
+    "2026-12-15T22:29:00.000Z", so handle that too just in case.
+    """
+    if isinstance(timestamp, str):
+        return datetime.fromisoformat(timestamp.replace("Z", "+00:00")).astimezone(timezone.utc).date()
+    return datetime.fromtimestamp(timestamp / 1000, tz=timezone.utc).date()
+
+
+def to_rows(item_id: int, points: list) -> list[tuple]:
     """
     Turn Weird Gloop points into (item_id, day, price, volume) rows.
 
@@ -67,11 +102,12 @@ def to_rows(item_id: int, points: list[list]) -> list[tuple]:
     """
     by_day = {}
     for point in points:
-        if len(point) < 2 or point[1] is None or point[1] <= 0:
+        parsed = read_point(point)
+        if parsed is None:
             continue
-        day = datetime.fromtimestamp(point[0] / 1000, tz=timezone.utc).date()
-        volume = point[2] if len(point) > 2 and point[2] is not None else None
-        by_day[day] = (item_id, day, int(round(point[1])),
+        timestamp, price, volume = parsed
+        day = to_date(timestamp)
+        by_day[day] = (item_id, day, int(round(price)),
                        int(volume) if volume is not None else None)
     return list(by_day.values())
 
